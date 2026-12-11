@@ -1,0 +1,800 @@
+/* 流氓手冊：小程序（PWA）功能
+ *
+ * 只要在 index.html 的 <head> 裡有一行 <script src="pwa.js"></script> 就會啟用：
+ * - 註冊 service worker（離線、更新提示）
+ * - 解鎖後（密碼門用 document.write 換掉整頁）自動重新掛上這些功能
+ * - 音樂：播放時在背景整首存到裝置、預載目前這一幕和下一幕的音樂
+ * - 鎖屏 / 通知列的播放控制（Media Session）
+ * - 左下角的「離線」小按鈕：查看與下載全部音樂
+ *
+ * 不碰密碼門的邏輯，也不讀取或保存密碼。
+ */
+(function () {
+  'use strict';
+  if (window.__lmPwa) return;
+  window.__lmPwa = true;
+
+  var AUDIO_CACHE = 'lm-audio-v1'; // 必須和 sw.js 一致
+  var APP_TITLE = '流氓';
+  var AUDIO_RE = /(?:\.\/)?(?:音樂|%E9%9F%B3%E6%A8%82)\/[^"'`<>\n\r]*?\.(?:mp3|m4a|wav|aac|ogg|flac)/gi;
+  var BASE = new URL('./', document.currentScript ? document.currentScript.src : location.href).href;
+
+  var reg = null;
+  var updateReady = false;
+  var manifestPromise = null;
+  var inflight = new Map();
+  var hooked = new WeakSet();
+  var current = null;
+  var lastPos = 0;
+
+  // ---------------- 啟動 ----------------
+
+  registerServiceWorker();
+  patchDocumentClose();
+  patchMediaPlay();
+  whenReady(initDocument);
+
+  function whenReady(fn) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', fn, { once: true });
+    } else {
+      setTimeout(fn, 0);
+    }
+  }
+
+  // 密碼門解鎖時用 document.open/write/close 換掉整頁，
+  // 這會清掉 window/document 上的事件，所以在 close 之後重新掛一次。
+  function patchDocumentClose() {
+    var proto = Document.prototype;
+    var orig = proto.close;
+    proto.close = function () {
+      var r = orig.apply(this, arguments);
+      if (this === document) {
+        // 先套用色系，避免解鎖後閃一下亮色。
+        injectStyles();
+        applyTheme();
+        whenReady(initDocument);
+      }
+      return r;
+    };
+  }
+
+  function isUnlocked() {
+    return !document.getElementById('gate');
+  }
+
+  function initDocument() {
+    wantedCache = null;
+    ensureHeadTags();
+    injectStyles();
+    window.addEventListener('hashchange', preloadAround);
+    window.addEventListener('online', refreshPanel);
+    window.addEventListener('offline', refreshPanel);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') checkForUpdate();
+    });
+    document.addEventListener('play', function (e) {
+      var t = e.target;
+      if (t instanceof HTMLMediaElement && !hooked.has(t)) { hookMedia(t); onPlay(t); }
+    }, true);
+    if (updateReady) showUpdateToast();
+    if (!isUnlocked()) return;
+    Array.prototype.forEach.call(document.querySelectorAll('audio, video'), hookMedia);
+    injectOfflineButton();
+    applyTheme();
+    injectThemeButton();
+    setTimeout(injectThemeButton, 1500);
+    preloadAround();
+    // 有些內容是腳本稍後才產生，晚一點再預載一次。
+    setTimeout(preloadAround, 1500);
+  }
+
+  function ensureHeadTags() {
+    var head = document.head || document.getElementsByTagName('head')[0];
+    if (!head) return;
+    function add(tag, attrs, selector) {
+      if (head.querySelector(selector)) return;
+      var el = document.createElement(tag);
+      Object.keys(attrs).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+      head.appendChild(el);
+    }
+    add('link', { rel: 'manifest', href: BASE + 'manifest.webmanifest' }, 'link[rel="manifest"]');
+    add('link', { rel: 'apple-touch-icon', href: BASE + 'icons/apple-touch-icon.png' }, 'link[rel="apple-touch-icon"]');
+    add('meta', { name: 'apple-mobile-web-app-capable', content: 'yes' }, 'meta[name="apple-mobile-web-app-capable"]');
+    add('meta', { name: 'mobile-web-app-capable', content: 'yes' }, 'meta[name="mobile-web-app-capable"]');
+    add('meta', { name: 'apple-mobile-web-app-title', content: APP_TITLE }, 'meta[name="apple-mobile-web-app-title"]');
+  }
+
+  // ---------------- Service worker 與更新提示 ----------------
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    var sw = navigator.serviceWorker;
+    sw.register(BASE + 'sw.js', { scope: BASE, updateViaCache: 'none' }).then(function (r) {
+      reg = r;
+      if (r.waiting && sw.controller) markUpdate();
+      r.addEventListener('updatefound', function () {
+        var nw = r.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', function () {
+          if (nw.state === 'installed' && sw.controller) markUpdate();
+        });
+      });
+    }).catch(function () {});
+
+    sw.addEventListener('message', function (e) {
+      if (e.data && e.data.type === 'update-available') markUpdate();
+    });
+
+    var reloading = false;
+    var hadController = !!sw.controller;
+    sw.addEventListener('controllerchange', function () {
+      // 第一次安裝時不重新整理；只有使用者按了「更新」換新版本時才重新整理。
+      if (!hadController) { hadController = true; return; }
+      if (reloading) return;
+      reloading = true;
+      location.reload();
+    });
+
+    setInterval(checkForUpdate, 10 * 60 * 1000);
+  }
+
+  function checkForUpdate() {
+    if (!navigator.onLine) return;
+    if (reg) reg.update().catch(function () {});
+    var c = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (c) c.postMessage({ type: 'check-update' });
+  }
+
+  function markUpdate() {
+    updateReady = true;
+    showUpdateToast();
+  }
+
+  function applyUpdate() {
+    if (reg && reg.waiting) {
+      reg.waiting.postMessage({ type: 'skip-waiting' });
+      // controllerchange 會重新整理；保險起見幾秒後也重新整理。
+      setTimeout(function () { location.reload(); }, 3000);
+    } else {
+      location.reload();
+    }
+  }
+
+  function showUpdateToast() {
+    if (!document.body || document.getElementById('lm-update')) return;
+    var box = document.createElement('div');
+    box.id = 'lm-update';
+    box.setAttribute('role', 'status');
+    box.innerHTML = '<span>手冊有新版本</span><button type="button" data-a="go">更新</button><button type="button" data-a="later" aria-label="稍後">稍後</button>';
+    box.addEventListener('click', function (e) {
+      var a = e.target && e.target.getAttribute('data-a');
+      if (a === 'go') applyUpdate();
+      if (a === 'later') box.remove();
+    });
+    document.body.appendChild(box);
+  }
+
+  // ---------------- 音樂快取 ----------------
+
+  function normalize(u) {
+    try {
+      var url = new URL(u, document.baseURI || BASE);
+      if (url.origin !== location.origin) return null;
+      return url.origin + url.pathname;
+    } catch (e) { return null; }
+  }
+
+  function isAudioUrl(u) {
+    var n = u && normalize(u);
+    return !!n && /\.(mp3|m4a|wav|aac|ogg|flac)$/i.test(n);
+  }
+
+  function loadManifest() {
+    if (!manifestPromise) {
+      manifestPromise = fetch(BASE + 'audio-manifest.json').then(function (r) {
+        return r.ok ? r.json() : { files: [] };
+      }).then(function (m) {
+        var map = new Map();
+        (m.files || []).forEach(function (f) {
+          var n = normalize(BASE + f.path);
+          if (n) map.set(n, f.bytes);
+        });
+        return map;
+      }).catch(function () { return new Map(); });
+    }
+    return manifestPromise;
+  }
+
+  function scanText(text, out) {
+    if (!text) return;
+    var m;
+    AUDIO_RE.lastIndex = 0;
+    while ((m = AUDIO_RE.exec(text))) {
+      var n = normalize(m[0]);
+      if (n) out.add(n);
+    }
+  }
+
+  // 找出某個區塊（或整份文件）用到的音樂網址。
+  function collectAudio(root, includeScripts) {
+    var out = new Set();
+    if (!root) return out;
+    var els = root.getElementsByTagName('*');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if ((el.tagName === 'AUDIO' || el.tagName === 'SOURCE') && el.src && isAudioUrl(el.src)) out.add(normalize(el.src));
+      var attrs = el.attributes;
+      for (var j = 0; j < attrs.length; j++) scanText(attrs[j].value, out);
+    }
+    if (includeScripts) {
+      Array.prototype.forEach.call(document.scripts, function (s) { if (!s.src) scanText(s.textContent, out); });
+    }
+    return out;
+  }
+
+  function cacheOpen() {
+    return ('caches' in window) ? caches.open(AUDIO_CACHE) : Promise.reject(new Error('no-cache-api'));
+  }
+
+  function isCached(url) {
+    return cacheOpen().then(function (c) { return c.match(url); }).then(function (r) { return !!r; }).catch(function () { return false; });
+  }
+
+  // 整首下載存進裝置（同一首同時只下載一次）。
+  function cacheAudio(url) {
+    if (inflight.has(url)) return inflight.get(url);
+    var p = cacheOpen().then(function (cache) {
+      return cache.match(url).then(function (hit) {
+        if (hit) return 'cached';
+        return fetch(url, { cache: 'no-store' }).then(function (res) {
+          if (!res.ok || res.status !== 200) throw new Error('HTTP ' + res.status);
+          return cache.put(url, res).then(function () { return 'saved'; });
+        });
+      });
+    });
+    p = p.finally(function () { inflight.delete(url); });
+    inflight.set(url, p);
+    return p;
+  }
+
+  function warm(urls) {
+    urls = Array.from(urls);
+    var i = 0;
+    function next() {
+      if (i >= urls.length) return Promise.resolve();
+      var u = urls[i++];
+      return cacheAudio(u).catch(function () {}).then(next);
+    }
+    return next();
+  }
+
+  // 預載目前這一幕和下一幕的音樂（id 像 act10 → 也預載 act11）。
+  function preloadAround() {
+    if (!isUnlocked() || !navigator.onLine) return;
+    var id = decodeURIComponent((location.hash || '').slice(1));
+    var ids = [];
+    if (id) {
+      ids.push(id);
+      var m = /^(.*?)(\d+)$/.exec(id);
+      if (m) ids.push(m[1] + (parseInt(m[2], 10) + 1));
+    } else {
+      ids.push('act0', 'act1');
+    }
+    var urls = new Set();
+    ids.forEach(function (x) {
+      var el = document.getElementById(x);
+      if (el) collectAudio(el, false).forEach(function (u) { urls.add(u); });
+    });
+    if (urls.size === 0) return;
+    loadManifest().then(function (map) {
+      var list = Array.from(urls).filter(function (u) { return map.size === 0 || map.has(u); });
+      return warm(list);
+    }).then(refreshPanel);
+  }
+
+  // ---------------- 播放：背景播放、鎖屏控制 ----------------
+
+  function patchMediaPlay() {
+    var proto = HTMLMediaElement.prototype;
+    var orig = proto.play;
+    proto.play = function () {
+      hookMedia(this);
+      return orig.apply(this, arguments);
+    };
+  }
+
+  function hookMedia(el) {
+    if (!el || !(el instanceof HTMLMediaElement) || hooked.has(el)) return;
+    hooked.add(el);
+    el.addEventListener('play', function () { onPlay(el); });
+    el.addEventListener('pause', function () { if (el === current) setState('paused'); });
+    el.addEventListener('ended', function () { if (el === current) setState('none'); });
+    el.addEventListener('timeupdate', function () {
+      if (el !== current) {
+        // 音效播完後，進度條和鎖屏回到還在播的音樂。
+        if (el.paused || !isMusic(el) || (current && !current.paused && isMusic(current))) return;
+        current = el;
+        setMetadata(el, el.currentSrc || el.src);
+        setState('playing');
+      }
+      updateSeekBar();
+      var now = Date.now();
+      if (now - lastPos > 4000) { lastPos = now; updatePosition(el); }
+    });
+    el.addEventListener('loadedmetadata', function () { if (el === current) { updatePosition(el); updateSeekBar(); } });
+    el.addEventListener('durationchange', function () { if (el === current) updateSeekBar(); });
+    el.addEventListener('seeked', function () { if (el === current) updateSeekBar(); });
+    el.addEventListener('emptied', function () { if (el === current) updateSeekBar(); });
+  }
+
+  // 音樂（音樂/ 資料夾裡的，或長度超過 30 秒的）才接管進度條和鎖屏，短音效不搶。
+  function isMusic(el) {
+    var src = el.currentSrc || el.src || '';
+    var n = normalize(src);
+    if (n && n.indexOf(BASE + '%E9%9F%B3%E6%A8%82/') === 0) return true;
+    return isFinite(el.duration) && el.duration > 30;
+  }
+
+  function onPlay(el) {
+    if (!(el instanceof HTMLMediaElement)) return;
+    if (current && current !== el && !current.paused && !isMusic(el)) return;
+    current = el;
+    showSeekBar();
+    var src = el.currentSrc || el.src;
+    if (src && isAudioUrl(src)) {
+      var n = normalize(src);
+      isCached(n).then(function (hit) { if (!hit && navigator.onLine) cacheAudio(n).then(refreshPanel, function () {}); });
+    }
+    setMetadata(el, src);
+    setState('playing');
+    updatePosition(el);
+  }
+
+  function titleFrom(src) {
+    try {
+      var name = decodeURIComponent(new URL(src, BASE).pathname.split('/').pop() || '');
+      return name.replace(/\.[^.]+$/, '') || APP_TITLE;
+    } catch (e) { return APP_TITLE; }
+  }
+
+  // 用音樂所在的那一幕當「專輯」名稱；找不到就用網址 # 後面那一幕。
+  function sectionTitle(media) {
+    var el = media && media.closest ? media.closest('section[id], article[id], [id^="act"]') : null;
+    if (!el) {
+      var id = decodeURIComponent((location.hash || '').slice(1));
+      el = id && document.getElementById(id);
+    }
+    var h = el && el.querySelector('h1, h2, h3, h4');
+    var t = (h ? h.textContent : '').replace(/\s+/g, ' ').trim();
+    return t ? t.slice(0, 60) : (document.title || APP_TITLE);
+  }
+
+  function setMetadata(el, src) {
+    if (!('mediaSession' in navigator)) return;
+    var ms = navigator.mediaSession;
+    try {
+      ms.metadata = new MediaMetadata({
+        title: titleFrom(src),
+        artist: APP_TITLE,
+        album: sectionTitle(el),
+        artwork: [
+          { src: BASE + 'icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+          { src: BASE + 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }
+        ]
+      });
+    } catch (e) {}
+    var list = Array.prototype.slice.call(document.querySelectorAll('audio'));
+    var idx = list.indexOf(el);
+    function act(name, fn) { try { ms.setActionHandler(name, fn); } catch (e) {} }
+    act('play', function () { if (current) current.play(); });
+    act('pause', function () { if (current) current.pause(); });
+    act('stop', function () { if (current) { current.pause(); current.currentTime = 0; setState('none'); } });
+    act('seekbackward', function (d) { if (current) current.currentTime = Math.max(0, current.currentTime - ((d && d.seekOffset) || 10)); });
+    act('seekforward', function (d) { if (current) current.currentTime = Math.min(current.duration || Infinity, current.currentTime + ((d && d.seekOffset) || 10)); });
+    act('seekto', function (d) {
+      if (!current || !d || d.seekTime == null) return;
+      if (d.fastSeek && current.fastSeek) current.fastSeek(d.seekTime); else current.currentTime = d.seekTime;
+    });
+    act('previoustrack', idx > 0 ? function () { switchTo(list[idx - 1]); } : null);
+    act('nexttrack', idx >= 0 && idx < list.length - 1 ? function () { switchTo(list[idx + 1]); } : null);
+  }
+
+  function switchTo(next) {
+    if (!next) return;
+    if (current && current !== next) current.pause();
+    next.currentTime = 0;
+    next.play().catch(function () {});
+  }
+
+  function setState(s) {
+    if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = s; } catch (e) {}
+    }
+  }
+
+  function updatePosition(el) {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+    var d = el.duration;
+    if (!isFinite(d) || d <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: d,
+        playbackRate: el.playbackRate || 1,
+        position: Math.min(Math.max(0, el.currentTime), d)
+      });
+    } catch (e) {}
+  }
+
+  // ---------------- 頁面裡的拖拉進度條 ----------------
+  // 手冊的播放器在加密內容裡，這裡從外面找到底部播放面板（有「淡出停止」「單曲循環」等按鈕的那塊），
+  // 在音量滑桿那一列上方插入進度條；找不到面板時改成畫面底部的一條浮動進度條。
+
+  var seekBar = null;
+  var seeking = false;
+
+  function fmt(t) {
+    if (!isFinite(t) || t < 0) return '--:--';
+    t = Math.floor(t);
+    var m = Math.floor(t / 60);
+    var sec = t % 60;
+    return m + ':' + (sec < 10 ? '0' : '') + sec;
+  }
+
+  function buildSeekBar() {
+    var bar = document.createElement('div');
+    bar.id = 'lm-seek';
+    bar.innerHTML = '<span class="lm-t" data-k="cur">0:00</span>' +
+      '<input type="range" min="0" max="1000" step="1" value="0" aria-label="播放進度">' +
+      '<span class="lm-t" data-k="dur">--:--</span>';
+    var input = bar.querySelector('input');
+    function preview() {
+      var d = current && current.duration;
+      if (isFinite(d)) bar.querySelector('[data-k="cur"]').textContent = fmt(input.value / 1000 * d);
+    }
+    function start() { seeking = true; }
+    function commit() {
+      var d = current && current.duration;
+      if (current && isFinite(d) && d > 0) {
+        var t = Math.min(d, Math.max(0, input.value / 1000 * d));
+        if (current.fastSeek && Math.abs(t - current.currentTime) > 5) current.fastSeek(t); else current.currentTime = t;
+      }
+      seeking = false;
+      updateSeekBar();
+    }
+    input.addEventListener('pointerdown', start);
+    input.addEventListener('touchstart', start, { passive: true });
+    input.addEventListener('input', function () { seeking = true; preview(); });
+    input.addEventListener('change', commit);
+    return bar;
+  }
+
+  function panelRange(root) {
+    var list = root.querySelectorAll('input[type="range"]');
+    for (var i = 0; i < list.length; i++) if (!list[i].closest('#lm-seek')) return list[i];
+    return null;
+  }
+
+  // 找到手冊底部的播放面板。
+  function findPlayerPanel() {
+    var keys = ['淡出停止', '單曲循環', '淡出接下一首', '停音效'];
+    var hit = null;
+    var cands = document.querySelectorAll('button, [role="button"], a, label, span, div');
+    for (var i = 0; i < cands.length && !hit; i++) {
+      var el = cands[i];
+      if (el.closest('#lm-panel, #lm-seek')) continue;
+      if (el.children.length > 3) continue;
+      var t = (el.textContent || '').trim();
+      for (var k = 0; k < keys.length; k++) if (t.indexOf(keys[k]) >= 0 && t.length < 20) { hit = el; break; }
+    }
+    if (!hit) return null;
+    var panel = null;
+    var withRange = null;
+    for (var a = hit.parentElement; a && a !== document.body; a = a.parentElement) {
+      if (!withRange && panelRange(a)) withRange = a;
+      var pos = getComputedStyle(a).position;
+      if (pos === 'fixed' || pos === 'sticky') { panel = a; break; }
+    }
+    return panel || withRange || hit.parentElement;
+  }
+
+  function placeSeekBar() {
+    if (!seekBar) seekBar = buildSeekBar();
+    var panel = findPlayerPanel();
+    if (panel) {
+      seekBar.className = 'lm-in-panel';
+      var range = panelRange(panel);
+      var row = range;
+      while (row && row.parentElement !== panel) row = row.parentElement;
+      if (seekBar.parentElement === panel && (!row || seekBar.nextSibling === row)) return;
+      if (row) panel.insertBefore(seekBar, row); else panel.appendChild(seekBar);
+      var accent = range ? getComputedStyle(range).accentColor : '';
+      if (accent && accent !== 'auto') seekBar.style.setProperty('--lm-accent', accent);
+    } else if (seekBar.parentElement !== document.body || seekBar.className !== 'lm-float') {
+      seekBar.className = 'lm-float';
+      document.body.appendChild(seekBar);
+    }
+  }
+
+  function showSeekBar() {
+    if (!isUnlocked() || !document.body) return;
+    // 播放面板通常在按下播放後才出現，等它畫好再放。
+    placeSeekBar();
+    setTimeout(function () { placeSeekBar(); updateSeekBar(); }, 300);
+    updateSeekBar();
+  }
+
+  function updateSeekBar() {
+    if (!seekBar) return;
+    var el = current;
+    var has = el && !el.ended && (el.currentSrc || el.src);
+    seekBar.hidden = !has;
+    if (!has || seeking) return;
+    if (!seekBar.isConnected) placeSeekBar();
+    var d = el.duration;
+    var input = seekBar.querySelector('input');
+    input.disabled = !isFinite(d) || d <= 0;
+    input.value = isFinite(d) && d > 0 ? Math.round(el.currentTime / d * 1000) : 0;
+    input.style.setProperty('--lm-p', (input.value / 10) + '%');
+    seekBar.querySelector('[data-k="cur"]').textContent = fmt(el.currentTime);
+    seekBar.querySelector('[data-k="dur"]').textContent = fmt(d);
+  }
+
+  // ---------------- 明亮 / 暗色一鍵切換 ----------------
+  // 手冊的配色寫在加密內容裡，這裡用「反轉亮度、保留色相」的濾鏡做暗色版：
+  // 整頁一起變暗，圖片和影片再反轉回來保持原色。選擇記在這台裝置上；
+  // 第一次依照手機系統的深色模式設定。
+
+  var THEME_KEY = 'lm-handbook.theme';
+  var lightThemeColor = null;
+
+  function savedTheme() {
+    try { return localStorage.getItem(THEME_KEY); } catch (e) { return null; }
+  }
+
+  function systemDark() {
+    return !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  function currentTheme() {
+    var t = savedTheme();
+    if (t === 'dark' || t === 'light') return t;
+    return systemDark() ? 'dark' : 'light';
+  }
+
+  function applyTheme() {
+    if (!isUnlocked()) return;
+    var root = document.documentElement;
+    var dark = currentTheme() === 'dark';
+    if (dark) root.setAttribute('data-lm-theme', 'dark'); else root.removeAttribute('data-lm-theme');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta && dark && document.head) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'theme-color');
+      meta.setAttribute('data-lm-orig', '');
+      document.head.appendChild(meta);
+    }
+    if (meta) {
+      if (lightThemeColor === null || !meta.hasAttribute('data-lm-orig')) {
+        if (!meta.hasAttribute('data-lm-orig')) meta.setAttribute('data-lm-orig', meta.getAttribute('content') || '');
+        lightThemeColor = meta.getAttribute('data-lm-orig');
+      }
+      meta.setAttribute('content', dark ? '#141012' : (lightThemeColor || '#fbeef3'));
+    }
+    var btn = document.getElementById('lm-theme-btn');
+    if (btn) {
+      btn.textContent = dark ? '☀ 明亮' : '☾ 暗色';
+      btn.setAttribute('aria-label', dark ? '切換成明亮版' : '切換成暗色版');
+      btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+    }
+  }
+
+  function toggleTheme() {
+    var next = currentTheme() === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    applyTheme();
+  }
+
+  if (window.matchMedia) {
+    try {
+      matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+        if (!savedTheme()) applyTheme();
+      });
+    } catch (e) {}
+  }
+
+  // 找到上方的「設定」按鈕，在它前面放一個同樣樣式的切換按鈕。
+  function injectThemeButton() {
+    if (!isUnlocked() || !document.body || document.getElementById('lm-theme-btn')) return;
+    var target = null;
+    var list = document.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (el.closest('#lm-panel, #lm-seek, #lm-update')) continue;
+      var t = (el.textContent || '').replace(/\s+/g, '');
+      if (t.length <= 6 && (t.indexOf('設定') >= 0 || t.indexOf('收起') >= 0)) { target = el; break; }
+    }
+    if (!target) return; // 找不到就只放在 ♪ 面板裡
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'lm-theme-btn';
+    if (target.className && typeof target.className === 'string') b.className = target.className;
+    b.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleTheme();
+    });
+    target.parentNode.insertBefore(b, target);
+    applyTheme();
+  }
+
+  // ---------------- 離線面板 ----------------
+
+  function injectStyles() {
+    if (!document.head || document.getElementById('lm-pwa-style')) return;
+    var st = document.createElement('style');
+    st.id = 'lm-pwa-style';
+    st.textContent = [
+      '#lm-update{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:2147483646;display:flex;gap:10px;align-items:center;padding:10px 12px 10px 16px;border-radius:12px;background:#2a231b;color:#f3ead9;border:1px solid #d7b07a;box-shadow:0 6px 24px rgba(0,0,0,.5);font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;white-space:nowrap}',
+      '#lm-update button{border:0;border-radius:8px;padding:7px 12px;font:inherit;font-weight:650;background:#d7b07a;color:#1a140e}',
+      '#lm-update button[data-a="later"]{background:transparent;color:#b8a789;padding:7px 6px}',
+      '#lm-offline-btn{position:fixed;left:calc(10px + env(safe-area-inset-left));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483645;width:34px;height:34px;border-radius:50%;border:1px solid #3a3228;background:rgba(28,24,20,.85);color:#d7b07a;font:16px/1 system-ui,sans-serif;opacity:.6;padding:0}',
+      '#lm-offline-btn[data-off="1"]{color:#e3a39a;opacity:.9}',
+      '#lm-panel{position:fixed;inset:auto 0 0 0;z-index:2147483647;max-width:440px;margin:0 auto;padding:18px 18px calc(18px + env(safe-area-inset-bottom));background:#1c1814;color:#f3ead9;border:1px solid #3a3228;border-radius:16px 16px 0 0;box-shadow:0 -8px 30px rgba(0,0,0,.6);font:15px/1.5 "PingFang TC","Noto Sans TC",system-ui,sans-serif}',
+      '#lm-panel h2{margin:0 0 8px;font-size:17px;font-weight:650;letter-spacing:.06em}',
+      '#lm-panel p{margin:6px 0;color:#b8a789}',
+      '#lm-panel .lm-bar{height:6px;border-radius:3px;background:#3a3228;overflow:hidden;margin:10px 0}',
+      '#lm-panel .lm-bar i{display:block;height:100%;width:0;background:#d7b07a;transition:width .2s}',
+      '#lm-panel .lm-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}',
+      '#lm-panel button{flex:1 1 auto;border:0;border-radius:10px;padding:11px 12px;font:inherit;font-weight:650;background:#d7b07a;color:#1a140e}',
+      '#lm-panel button.lm-sub{background:#2a231b;color:#f3ead9;border:1px solid #3a3228}',
+      '#lm-panel button:disabled{opacity:.5}',
+      '#lm-seek{display:flex;align-items:center;gap:10px;box-sizing:border-box;font:600 14px/1 "PingFang TC","Noto Sans TC",system-ui,sans-serif;font-variant-numeric:tabular-nums;color:inherit;--lm-accent:#7c4dbd}',
+      '#lm-seek[hidden]{display:none}',
+      '#lm-seek.lm-in-panel{width:100%;flex:1 0 100%;padding:8px 2px 4px}',
+      '#lm-seek.lm-float{position:fixed;left:calc(52px + env(safe-area-inset-left));right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483644;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.92);color:#4a3b5c;box-shadow:0 4px 16px rgba(0,0,0,.18)}',
+      '#lm-seek .lm-t{min-width:3.2em;text-align:center;opacity:.8}',
+      '#lm-seek input{flex:1;min-width:0;height:28px;margin:0;accent-color:var(--lm-accent);touch-action:none}',
+      '#lm-seek input:disabled{opacity:.4}',
+      'html[data-lm-theme="dark"]{filter:invert(1) hue-rotate(180deg);background:#fff}',
+      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
+      'html[data-lm-theme="dark"] picture img{filter:none}',
+      '#lm-theme-btn{white-space:nowrap}'
+    ].join('\n');
+    document.head.appendChild(st);
+  }
+
+  function injectOfflineButton() {
+    if (!document.body || document.getElementById('lm-offline-btn')) return;
+    var b = document.createElement('button');
+    b.id = 'lm-offline-btn';
+    b.type = 'button';
+    b.title = '離線與音樂';
+    b.setAttribute('aria-label', '離線與音樂');
+    b.textContent = '♪';
+    b.addEventListener('click', togglePanel);
+    document.body.appendChild(b);
+    refreshPanel();
+  }
+
+  var downloading = false;
+
+  function togglePanel() {
+    var p = document.getElementById('lm-panel');
+    if (p) { p.remove(); return; }
+    p = document.createElement('div');
+    p.id = 'lm-panel';
+    p.innerHTML = '<h2>離線與音樂</h2>' +
+      '<p data-k="net"></p><p data-k="count">計算中…</p>' +
+      '<div class="lm-bar"><i></i></div>' +
+      '<p data-k="tip"></p>' +
+      '<div class="lm-row">' +
+      '<button type="button" data-a="all">下載全部音樂</button>' +
+      '<button type="button" class="lm-sub" data-a="theme">切換明亮 / 暗色</button>' +
+      '<button type="button" class="lm-sub" data-a="clear">清除已存音樂</button>' +
+      '<button type="button" class="lm-sub" data-a="close">關閉</button></div>';
+    p.addEventListener('click', function (e) {
+      var a = e.target && e.target.getAttribute('data-a');
+      if (a === 'close') p.remove();
+      if (a === 'all') downloadAll();
+      if (a === 'clear') clearAudio();
+      if (a === 'theme') toggleTheme();
+    });
+    document.body.appendChild(p);
+    refreshPanel();
+  }
+
+  function isIOS() {
+    return /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function isStandalone() {
+    return (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  }
+
+  function mb(n) { return (n / 1048576).toFixed(n > 104857600 ? 0 : 1) + ' MB'; }
+
+  // 手冊用到的音樂；找不到連結時改用整個資料夾的清單。
+  var wantedCache = null;
+  function wantedAudio() {
+    if (wantedCache) return wantedCache;
+    wantedCache = loadManifest().then(function (map) {
+      var found = Array.from(collectAudio(document.documentElement, true));
+      var list = map.size ? found.filter(function (u) { return map.has(u); }) : found;
+      var fromFolder = false;
+      if (list.length === 0 && map.size) { list = Array.from(map.keys()); fromFolder = true; }
+      var total = list.reduce(function (s, u) { return s + (map.get(u) || 0); }, 0);
+      return { list: list, total: total, map: map, fromFolder: fromFolder };
+    });
+    return wantedCache;
+  }
+
+  function refreshPanel() {
+    var btn = document.getElementById('lm-offline-btn');
+    if (btn) btn.setAttribute('data-off', navigator.onLine ? '0' : '1');
+    var p = document.getElementById('lm-panel');
+    if (!p) return;
+    p.querySelector('[data-k="net"]').textContent = navigator.onLine ? '目前有網路。' : '目前離線：只能播放已存在裝置上的音樂。';
+    var tip = '';
+    if (isIOS() && !isStandalone()) tip = 'iPhone / iPad：先用 Safari 的「分享 → 加入主畫面」，再從主畫面打開下載，背景播放和保存都比較穩定。';
+    p.querySelector('[data-k="tip"]').textContent = tip;
+    wantedAudio().then(function (w) {
+      return cacheOpen().then(function (c) { return c.keys(); }).catch(function () { return []; }).then(function (keys) {
+        var have = new Set(keys.map(function (r) { return normalize(r.url); }));
+        var done = w.list.filter(function (u) { return have.has(u); });
+        var doneBytes = done.reduce(function (s, u) { return s + (w.map.get(u) || 0); }, 0);
+        var head = w.fromFolder ? '找不到手冊內的音樂連結，改用「音樂」資料夾全部 ' : '這本手冊用到 ';
+        var line = head + w.list.length + ' 首' + (w.total ? '（約 ' + mb(w.total) + '）' : '') +
+          '，已存在裝置上 ' + done.length + ' 首' + (doneBytes ? '（' + mb(doneBytes) + '）' : '') + '。';
+        p.querySelector('[data-k="count"]').textContent = line;
+        p.querySelector('.lm-bar i').style.width = (w.list.length ? Math.round(done.length / w.list.length * 100) : 0) + '%';
+        var all = p.querySelector('[data-a="all"]');
+        all.disabled = downloading || !navigator.onLine || done.length === w.list.length;
+        all.textContent = downloading ? '下載中…' : (done.length === w.list.length && w.list.length ? '已全部下載' : '下載全部音樂');
+        if (navigator.storage && navigator.storage.estimate) {
+          navigator.storage.estimate().then(function (e) {
+            if (!e || !e.quota) return;
+            var free = e.quota - (e.usage || 0);
+            var el = p.querySelector('[data-k="count"]');
+            if (el && el.textContent.indexOf('可用空間') < 0) el.textContent += ' 這個 App 還可用的空間約 ' + mb(free) + '。';
+          });
+        }
+      });
+    });
+  }
+
+  function downloadAll() {
+    if (downloading) return;
+    downloading = true;
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+    refreshPanel();
+    wantedAudio().then(function (w) {
+      var failed = 0;
+      var full = false;
+      var i = 0;
+      function step() {
+        if (i >= w.list.length || full) return Promise.resolve();
+        var u = w.list[i++];
+        return cacheAudio(u).catch(function (e) {
+          failed++;
+          if (e && (e.name === 'QuotaExceededError' || /quota/i.test(String(e)))) full = true;
+        }).then(function () { refreshPanel(); return step(); });
+      }
+      return Promise.all([step(), step()]).then(function () {
+        downloading = false;
+        refreshPanel();
+        var p = document.getElementById('lm-panel');
+        if (!p) return;
+        var t = p.querySelector('[data-k="tip"]');
+        if (full) t.textContent = '裝置空間不夠，沒能全部存下。可以先清除再只存需要的幾幕，或空出空間後再試。';
+        else if (failed) t.textContent = failed + ' 首沒下載成功，可以等網路穩定後再按一次。';
+        else t.textContent = '全部存好了，沒有網路也能播放。';
+      });
+    });
+  }
+
+  function clearAudio() {
+    if (!confirm('要刪除已存在這台裝置上的音樂嗎？之後播放會重新從網路下載。')) return;
+    if ('caches' in window) caches.delete(AUDIO_CACHE).then(refreshPanel);
+  }
+})();
