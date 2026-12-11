@@ -37,12 +37,13 @@
   //   to.button   ：要接的那首，在頁面上的播放按鈕曲名（優先按同一幕裡的那顆，面板標題會跟著更新）
   //   to.file     ：按不到按鈕、或按了沒播出來時，直接播這個檔名的檔案
   // 要加新的接歌，照格式多加一行即可。
-  var CHAINS = [
+  // （打包工具 generator/make_site.py 會依劇本資料夾 網站.json 的「接歌」替換 CHAINS:BEGIN 到 CHAINS:END 之間）
+  var CHAINS = /* CHAINS:BEGIN */[
     {
       from: { file: /開場電台/, title: /電台音訊/ },
       to: { button: /Me\s*And\s*The\s*Devil/i, file: /開場認罪/ }
     }
-  ];
+  ]/* CHAINS:END */;
 
   // ---------------- 啟動 ----------------
 
