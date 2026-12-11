@@ -71,6 +71,13 @@ def build_pwa_js(site):
                      s, flags=re.S)
     if n != 1:
         raise SystemExit('pwa.js 裡找不到 CHAINS:BEGIN/END 記號')
+    droom = site.get('小黑屋欄', True)
+    if not isinstance(droom, bool):
+        raise SystemExit('網站.json 的「小黑屋欄」只能寫 true 或 false')
+    new, n = re.subn(r'/\* DROOM:BEGIN \*/(true|false)/\* DROOM:END \*/',
+                     '/* DROOM:BEGIN */%s/* DROOM:END */' % ('true' if droom else 'false'), new)
+    if n != 1:
+        raise SystemExit('pwa.js 裡找不到 DROOM:BEGIN/END 記號')
     new = new.replace("var APP_TITLE = '流氓';", 'var APP_TITLE = %s;' % json.dumps(site['App名稱'], ensure_ascii=False))
     if site['代號'] != 'lm':
         new = new.replace("'lm-audio-v1'", "'%s-audio-v1'" % site['代號'])

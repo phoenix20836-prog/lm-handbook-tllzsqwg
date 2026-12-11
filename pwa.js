@@ -45,6 +45,12 @@
     }
   ]/* CHAINS:END */;
 
+  // ---------------- 小黑屋欄 ----------------
+  // 每一幕「需要道具」右邊列出本幕的小黑屋配對（玩家－NPC），選了「我是…」之後，自己那間會亮起來。
+  // 資料直接取自頁面裡的「小房間流程」區塊，不用重新加密。設成 false 就不顯示。
+  // （打包工具會依 網站.json 的「小黑屋欄」替換 DROOM:BEGIN 到 DROOM:END 之間）
+  var DROOM = /* DROOM:BEGIN */true/* DROOM:END */;
+
   // ---------------- 啟動 ----------------
 
   registerServiceWorker();
@@ -101,6 +107,7 @@
     Array.prototype.forEach.call(document.querySelectorAll('audio, video'), hookMedia);
     injectOfflineButton();
     installBackGuard();
+    if (DROOM) buildDarkRooms();
     applyTheme();
     injectThemeButton();
     setTimeout(injectThemeButton, 1500);
@@ -1143,6 +1150,173 @@
     applyTheme();
   }
 
+  // ---------------- 小黑屋欄 ----------------
+  // 頁面裡每個小房間都是 .room 區塊：.rh 是標題（「🚪 小房間流程：阿奇&黛利拉」），
+  // .rm 是「進入：阿奇、黛利拉」。「我是…」按鈕上的角色是 NPC，其餘是玩家；
+  // 只寫一個字的（「羌&程」）用 NPC 名或同一間房裡寫出來的全名補齊。
+
+  var droomHooked = false;
+  var ROOM_SUFFIX = /(小黑屋|私聊房間|私聊|小房間|副房)$/;
+
+  function roleNames() {
+    var out = [];
+    Array.prototype.forEach.call(document.querySelectorAll('.roles button[data-r]'), function (b) {
+      var r = (b.getAttribute('data-r') || '').trim();
+      if (r && out.indexOf(r) < 0) out.push(r);
+    });
+    return out;
+  }
+
+  function roomParts(room) {
+    var rm = room.querySelector('.rm');
+    var txt = rm ? (rm.textContent || '').replace(/^\s*進入\s*[：:]\s*/, '') : '';
+    var parts = txt.split(/[、，,／\/]/).map(function (x) { return x.trim(); }).filter(Boolean);
+    if (!parts.length) {
+      var rh = room.querySelector('.rh');
+      var t = rh ? (rh.textContent || '') : '';
+      t = t.replace(/^[^：:]*[：:]/, '').trim().replace(ROOM_SUFFIX, '');
+      parts = t.split(/[&＆和與＋+]/).map(function (x) { return x.trim(); }).filter(Boolean);
+    }
+    return parts;
+  }
+
+  function roleColor(name) {
+    var cards = document.querySelectorAll('.card[data-r]');
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute('data-r') !== name) continue;
+      var c = cards[i].style.getPropertyValue('--c');
+      if (c) return { c: c.trim(), ct: (cards[i].style.getPropertyValue('--ct') || '').trim() };
+    }
+    return null;
+  }
+
+  function buildDarkRooms() {
+    var panes = document.querySelectorAll('section.pane[id^="p_act"]');
+    if (!panes.length) return;
+    var roles = roleNames();
+    var rooms = document.querySelectorAll('section.pane[id^="p_act"] .room');
+    // 全劇本出現過的全名，用來補齊只寫一個字的人名
+    var fullNames = [];
+    Array.prototype.forEach.call(rooms, function (room) {
+      roomParts(room).forEach(function (n) { if (n.length >= 2 && fullNames.indexOf(n) < 0) fullNames.push(n); });
+    });
+    roles.forEach(function (n) { if (fullNames.indexOf(n) < 0) fullNames.push(n); });
+
+    function resolve(part, room) {
+      if (roles.indexOf(part) >= 0) return { name: part, npc: true };
+      if (part.length === 1) {
+        var r = roles.filter(function (x) { return x.charAt(0) === part; });
+        if (r.length === 1) return { name: r[0], npc: true };
+        var body = room.querySelector('.rbody');
+        var text = body ? body.textContent || '' : '';
+        var best = null;
+        var bestAt = Infinity;
+        fullNames.forEach(function (n) {
+          if (n.charAt(0) !== part || roles.indexOf(n) >= 0) return;
+          var at = text.indexOf(n);
+          if (at >= 0 && at < bestAt) { best = n; bestAt = at; }
+        });
+        if (best) return { name: best, npc: false };
+      }
+      return { name: part, npc: false };
+    }
+
+    Array.prototype.forEach.call(panes, function (pane) {
+      if (pane.hasAttribute('data-lm-droom') || pane.querySelector('.sum-droom')) return;
+      pane.setAttribute('data-lm-droom', '');
+      var pairs = [];
+      var seen = {};
+      Array.prototype.forEach.call(pane.querySelectorAll('.room'), function (room) {
+        var who = roomParts(room).map(function (p) { return resolve(p, room); });
+        var npcs = who.filter(function (w) { return w.npc; }).map(function (w) { return w.name; });
+        var players = who.filter(function (w) { return !w.npc; }).map(function (w) { return w.name; });
+        var items = [];
+        if (npcs.length && players.length) {
+          players.forEach(function (pl) { npcs.forEach(function (n) { items.push({ label: pl + '－' + n, r: n }); }); });
+        } else if (who.length) {
+          items.push({ label: who.map(function (w) { return w.name; }).join('－'), r: npcs.join('＋') });
+        }
+        items.forEach(function (it) {
+          if (seen[it.label]) return;
+          seen[it.label] = true;
+          pairs.push(it);
+        });
+      });
+
+      var ul = document.createElement('ul');
+      ul.className = 'droom-pairs';
+      if (!pairs.length) {
+        var none = document.createElement('li');
+        none.className = 'droom-none';
+        none.textContent = '本幕沒有小黑屋';
+        ul.appendChild(none);
+      }
+      pairs.forEach(function (it) {
+        var li = document.createElement('li');
+        li.textContent = it.label;
+        if (it.r) {
+          li.setAttribute('data-r', it.r);
+          var col = roleColor(it.r.split('＋')[0]);
+          if (col) { li.style.setProperty('--c', col.c); if (col.ct) li.style.setProperty('--ct', col.ct); }
+        }
+        ul.appendChild(li);
+      });
+
+      var sum = document.createElement('div');
+      sum.className = 'act-sum lm-act-sum';
+      var left = document.createElement('div');
+      left.className = 'sum-props';
+      var right = document.createElement('div');
+      right.className = 'sum-droom';
+      var h = document.createElement('h3');
+      h.textContent = '小黑屋';
+      right.appendChild(h);
+      right.appendChild(ul);
+      sum.appendChild(left);
+      sum.appendChild(right);
+
+      // 找「需要道具」標題和它下面的清單，一起搬進左欄
+      var propsH = null;
+      Array.prototype.forEach.call(pane.children, function (el) {
+        if (!propsH && el.tagName === 'H3' && /需要道具/.test(el.textContent || '')) propsH = el;
+      });
+      if (propsH) {
+        pane.insertBefore(sum, propsH);
+        var next = propsH.nextElementSibling;
+        left.appendChild(propsH);
+        if (next && next.tagName !== 'H3' && !(next.classList && (next.classList.contains('chips') || next.tagName === 'DETAILS'))) left.appendChild(next);
+      } else {
+        var anchor = null;
+        Array.prototype.forEach.call(pane.children, function (el) {
+          if (!anchor && (el.tagName === 'DETAILS' || (el.tagName === 'H3' && /出場/.test(el.textContent || '')))) anchor = el;
+        });
+        if (anchor) pane.insertBefore(sum, anchor); else pane.appendChild(sum);
+      }
+    });
+
+    applyDarkRoomMe();
+    if (droomHooked) return;
+    droomHooked = true;
+    document.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest && e.target.closest('.roles button');
+      if (b) setTimeout(applyDarkRoomMe, 0);
+    });
+  }
+
+  // 跟著「我是…」：自己參與的小黑屋亮起來，其他角色的變淡（和台詞框同一套規則）。
+  function applyDarkRoomMe() {
+    var on = document.querySelector('.roles button.on');
+    var me = on ? on.getAttribute('data-r') || '' : '';
+    var roles = roleNames();
+    Array.prototype.forEach.call(document.querySelectorAll('.lm-act-sum .droom-pairs li[data-r]'), function (li) {
+      var parts = (li.getAttribute('data-r') || '').split(/[＋+]/).filter(Boolean);
+      var isRole = parts.some(function (p) { return roles.indexOf(p) >= 0; });
+      var mine = !!me && parts.indexOf(me) >= 0;
+      li.classList.toggle('me', mine);
+      li.classList.toggle('dim', !!me && isRole && !mine);
+    });
+  }
+
   // ---------------- 離線面板 ----------------
 
   function injectStyles() {
@@ -1179,7 +1353,16 @@
       'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-toast,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
       'html[data-lm-theme="dark"] picture img{filter:none}',
       'html[data-lm-theme="dark"] [data-lm-bg]{transition:box-shadow .2s ease,transform .2s ease}',
-      '#lm-theme-btn{white-space:nowrap}'
+      '#lm-theme-btn{white-space:nowrap}',
+      '.act-sum{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start;margin:8px 0 14px}',
+      '.act-sum .sum-props h3,.act-sum .sum-droom h3{margin:0 0 8px}',
+      '.act-sum .sum-props .items{margin-top:0}',
+      '.droom-pairs{list-style:none;margin:0;padding:0!important}',
+      '.droom-pairs li{margin:0 0 6px;padding:7px 10px;border:1px solid var(--bb,#EBD3DB);border-radius:6px;background:var(--card,#fff);color:var(--tx,#3A2A30);font-size:14px;line-height:1.35;word-break:break-word;transition:background .15s,border-color .15s,opacity .15s}',
+      '.droom-pairs li.me{background:color-mix(in srgb,var(--c,#B0204F) 30%,#fff);border:2px solid var(--c,#B0204F);padding:6px 9px;font-weight:700;color:#2A1B21;opacity:1}',
+      '.droom-pairs li.dim{opacity:.55}',
+      '.droom-pairs li.droom-none{color:var(--mu,#6E5560);border-style:dashed;background:transparent}',
+      '@media (max-width:520px){.act-sum{grid-template-columns:1fr;gap:4px}}'
     ].join('\n');
     document.head.appendChild(st);
   }
