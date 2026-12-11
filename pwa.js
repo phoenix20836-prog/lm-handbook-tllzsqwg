@@ -590,10 +590,10 @@
     }
   }
 
-  // ---------------- 暗色版：讓各角色的底色看得出來 ----------------
-  // 濾鏡會把很淡的底色（淡綠、淡橘、淡藍、淡黃）反轉成幾乎全黑。暗色版時，
-  // 把這些淡底色在「反轉前」調深、調飽和一點，反轉後就是看得出顏色的深色底；
-  // 灰色小字也調深一點，反轉後變亮。頁面本身的底色和明亮版都不變。
+  // ---------------- 暗色版：讓台詞框看得出是誰的 ----------------
+  // 濾鏡會把台詞框很淡的底色反轉成幾乎全黑，和頁面底色混在一起。暗色版時，
+  // 只調整「左邊有角色色條」的台詞 / 動作框：底色換成該角色顏色的深色版，
+  // 左色條和邊框調亮；灰色小字也調亮。頁面底色、頂部、按鈕和明亮版都不變。
 
   var tuneObserver = null;
   var tuneTimer = null;
@@ -633,24 +633,65 @@
     return 'hsla(' + Math.round(h) + ', ' + Math.round(s * 100) + '%, ' + Math.round(l * 100) + '%, ' + (a == null ? 1 : a) + ')';
   }
 
-  // 淡底色（有色相、很亮）→ 反轉前調成較深、較飽和的同色系。
-  var pageBg = null;
-
-  function sameColor(a, b) {
-    return a && b && Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b) < 0.03;
+  // 台詞 / 動作框的辨識方式：左邊有一條彩色粗邊（角色色條）。
+  // 用那條色條的顏色當這個框的底色，反轉後就是看得出是誰的深色框。
+  function speakerHue(cs) {
+    if (cs.borderLeftStyle === 'none' || cs.borderLeftStyle === 'hidden') return null;
+    if ((parseFloat(cs.borderLeftWidth) || 0) < 3) return null;
+    var c = parseColor(cs.borderLeftColor);
+    if (!c || c.a < 0.3) return null;
+    var chroma = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+    if (chroma < 0.15) return null;
+    return toHsl(c);
   }
 
-  function tunedBackground(c) {
-    var x = toHsl(c);
-    var chroma = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
-    if (x.a < 0.08 || x.l < 0.86 || chroma < 0.03 || sameColor(c, pageBg)) return null;
-    return hsl(x.h, Math.max(x.s, 0.55), 0.74, Math.max(x.a, 0.9));
+  var BORDER_SIDES = ['top', 'right', 'bottom'];
+  var selHue = null;
+
+  function colorOf(cs) {
+    var bg = parseColor(cs.backgroundColor);
+    if (bg && bg.a >= 0.3) return bg;
+    var stop = (cs.backgroundImage || '').match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/i);
+    return stop ? parseColor(stop[0]) : null;
+  }
+
+  function chromaOf(c) {
+    return Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+  }
+
+  // 目前選中的角色（「我是…」按鈕中顏色最飽和的那個）的色相；沒有選中就回傳 null。
+  function selectedRoleHue() {
+    var best = null;
+    var bestChroma = 0.2;
+    var list = document.querySelectorAll('button, [role="button"], a, div, span');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (el.children.length > 2) continue;
+      var t = (el.textContent || '').replace(/\s+/g, '');
+      if (t.indexOf('我是') !== 0 || t.length > 8) continue;
+      var c = colorOf(getComputedStyle(el));
+      if (!c) continue;
+      var ch = chromaOf(c);
+      var pressed = el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true';
+      if (pressed) ch += 1;
+      if (ch > bestChroma) { bestChroma = ch; best = toHsl(c).h; }
+    }
+    return best;
+  }
+
+  function hueDiff(a, b) {
+    var d = Math.abs(a - b) % 360;
+    return d > 180 ? 360 - d : d;
   }
 
   function untuneElement(el) {
     if (el.hasAttribute('data-lm-bg')) {
       el.style.removeProperty('background-color');
-      if (el.getAttribute('data-lm-bg') === 'img') el.style.removeProperty('background-image');
+      el.style.removeProperty('background-image');
+      el.style.removeProperty('border-left-color');
+      el.style.removeProperty('box-shadow');
+      el.style.removeProperty('transform');
+      BORDER_SIDES.forEach(function (side) { el.style.removeProperty('border-' + side + '-color'); });
       el.removeAttribute('data-lm-bg');
     }
     if (el.hasAttribute('data-lm-fg')) {
@@ -664,21 +705,32 @@
     var tag = el.tagName;
     if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'SVG' || tag === 'svg' || tag === 'SCRIPT' || tag === 'STYLE') return;
     var cs = getComputedStyle(el);
-    // 佔滿整個畫面的外框視為頁面底色，不動。
-    var fullPage = el.offsetWidth >= window.innerWidth * 0.98 && el.offsetHeight >= window.innerHeight * 0.9;
-    var bg = fullPage ? null : parseColor(cs.backgroundColor);
-    var tuned = bg && tunedBackground(bg);
-    if (!tuned && !fullPage && (!bg || bg.a < 0.08) && /gradient/.test(cs.backgroundImage || '')) {
-      // 淡色漸層：每個色點都是淡底色時，換成一個調過的單色。
-      var stops = (cs.backgroundImage.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).map(parseColor).filter(Boolean);
-      if (stops.length && stops.every(function (c) { return tunedBackground(c); })) {
-        el.style.setProperty('background-image', 'none', 'important');
-        el.style.setProperty('background-color', tunedBackground(stops[0]), 'important');
-        el.setAttribute('data-lm-bg', 'img');
+    var hue = speakerHue(cs);
+    if (hue && !el.style.getPropertyValue('background-color')) {
+      var sat = Math.max(hue.s, 0.55);
+      // 反轉前的顏色：底色亮 78%（反轉後約 22%，看得出色相的深色框），
+      // 左色條亮 36%（反轉後約 64%，明亮醒目），其他三邊亮 58%。
+      el.style.setProperty('background-color', hsl(hue.h, sat, 0.78, 1), 'important');
+      if (/gradient/.test(cs.backgroundImage || '')) el.style.setProperty('background-image', 'none', 'important');
+      el.style.setProperty('border-left-color', hsl(hue.h, Math.max(hue.s, 0.7), 0.36, 1), 'important');
+      BORDER_SIDES.forEach(function (side) {
+        if ((parseFloat(cs['border' + side.charAt(0).toUpperCase() + side.slice(1) + 'Width']) || 0) > 0) {
+          el.style.setProperty('border-' + side + '-color', hsl(hue.h, sat, 0.58, 1), 'important');
+        }
+      });
+      el.setAttribute('data-lm-bg', 'box');
+      // 選中角色的台詞框：凸起的立體卡片。濾鏡會反轉顏色，所以這裡寫的是反轉前的顏色。
+      if (selHue !== null && hueDiff(hue.h, selHue) < 30) {
+        el.style.setProperty('background-color', hsl(hue.h, Math.min(1, sat + 0.1), 0.72, 1), 'important');
+        el.style.setProperty('box-shadow', [
+          '0 10px 24px ' + hsl(hue.h, 0.7, 0.35, 0.55), // 反轉後：同色系的柔光，讓框浮起來
+          '0 3px 0 ' + hsl(hue.h, 0.7, 0.3, 0.6),        // 反轉後：底下一圈亮邊（厚度感）
+          'inset 0 2px 0 rgba(0,0,0,.3)',                // 反轉後：上緣亮光
+          'inset 0 -3px 0 rgba(255,255,255,.4)'          // 反轉後：下緣暗邊
+        ].join(', '), 'important');
+        el.style.setProperty('transform', 'translateY(-2px)', 'important');
+        el.setAttribute('data-lm-bg', 'raised');
       }
-    } else if (tuned && !el.style.getPropertyValue('background-color')) {
-      el.style.setProperty('background-color', tuned, 'important');
-      el.setAttribute('data-lm-bg', '1');
     }
     // 灰色字（反轉後太暗）：調深一點，反轉後就變亮。
     var fg = parseColor(cs.color);
@@ -692,16 +744,10 @@
     }
   }
 
-  function readPageBg() {
-    var b = parseColor(getComputedStyle(document.body).backgroundColor);
-    if (!b || b.a < 0.08) b = parseColor(getComputedStyle(document.documentElement).backgroundColor);
-    pageBg = b && b.a >= 0.08 ? b : null;
-  }
-
   function tuneTree(root) {
     if (!root || root.nodeType !== 1) return;
     tuning = true;
-    if (root === document.body || !pageBg) readPageBg();
+    selHue = selectedRoleHue();
     try {
       var all = [root].concat(Array.prototype.slice.call(root.getElementsByTagName('*')));
       all.forEach(untuneElement);
@@ -731,6 +777,7 @@
         var list = Array.from(pending);
         pending.clear();
         if (document.documentElement.getAttribute('data-lm-theme') !== 'dark') return;
+        if (selectedRoleHue() !== selHue) list = [document.body];
         list.forEach(function (n) { if (n.isConnected) tuneTree(n); });
         tuneObserver.takeRecords();
       }, 30);
@@ -815,6 +862,7 @@
       'html[data-lm-theme="dark"]{filter:invert(1) hue-rotate(180deg);background:#fff}',
       'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
       'html[data-lm-theme="dark"] picture img{filter:none}',
+      'html[data-lm-theme="dark"] [data-lm-bg]{transition:box-shadow .2s ease,transform .2s ease}',
       '#lm-theme-btn{white-space:nowrap}'
     ].join('\n');
     document.head.appendChild(st);
