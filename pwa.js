@@ -49,7 +49,12 @@
     var orig = proto.close;
     proto.close = function () {
       var r = orig.apply(this, arguments);
-      if (this === document) whenReady(initDocument);
+      if (this === document) {
+        // 先套用色系，避免解鎖後閃一下亮色。
+        injectStyles();
+        applyTheme();
+        whenReady(initDocument);
+      }
       return r;
     };
   }
@@ -76,6 +81,9 @@
     if (!isUnlocked()) return;
     Array.prototype.forEach.call(document.querySelectorAll('audio, video'), hookMedia);
     injectOfflineButton();
+    applyTheme();
+    injectThemeButton();
+    setTimeout(injectThemeButton, 1500);
     preloadAround();
     // 有些內容是腳本稍後才產生，晚一點再預載一次。
     setTimeout(preloadAround, 1500);
@@ -95,7 +103,6 @@
     add('meta', { name: 'apple-mobile-web-app-capable', content: 'yes' }, 'meta[name="apple-mobile-web-app-capable"]');
     add('meta', { name: 'mobile-web-app-capable', content: 'yes' }, 'meta[name="mobile-web-app-capable"]');
     add('meta', { name: 'apple-mobile-web-app-title', content: APP_TITLE }, 'meta[name="apple-mobile-web-app-title"]');
-    add('meta', { name: 'theme-color', content: '#120f0c' }, 'meta[name="theme-color"]');
   }
 
   // ---------------- Service worker 與更新提示 ----------------
@@ -533,6 +540,94 @@
     seekBar.querySelector('[data-k="dur"]').textContent = fmt(d);
   }
 
+  // ---------------- 明亮 / 暗色一鍵切換 ----------------
+  // 手冊的配色寫在加密內容裡，這裡用「反轉亮度、保留色相」的濾鏡做暗色版：
+  // 整頁一起變暗，圖片和影片再反轉回來保持原色。選擇記在這台裝置上；
+  // 第一次依照手機系統的深色模式設定。
+
+  var THEME_KEY = 'lm-handbook.theme';
+  var lightThemeColor = null;
+
+  function savedTheme() {
+    try { return localStorage.getItem(THEME_KEY); } catch (e) { return null; }
+  }
+
+  function systemDark() {
+    return !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  function currentTheme() {
+    var t = savedTheme();
+    if (t === 'dark' || t === 'light') return t;
+    return systemDark() ? 'dark' : 'light';
+  }
+
+  function applyTheme() {
+    if (!isUnlocked()) return;
+    var root = document.documentElement;
+    var dark = currentTheme() === 'dark';
+    if (dark) root.setAttribute('data-lm-theme', 'dark'); else root.removeAttribute('data-lm-theme');
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta && dark && document.head) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'theme-color');
+      meta.setAttribute('data-lm-orig', '');
+      document.head.appendChild(meta);
+    }
+    if (meta) {
+      if (lightThemeColor === null || !meta.hasAttribute('data-lm-orig')) {
+        if (!meta.hasAttribute('data-lm-orig')) meta.setAttribute('data-lm-orig', meta.getAttribute('content') || '');
+        lightThemeColor = meta.getAttribute('data-lm-orig');
+      }
+      meta.setAttribute('content', dark ? '#141012' : (lightThemeColor || '#fbeef3'));
+    }
+    var btn = document.getElementById('lm-theme-btn');
+    if (btn) {
+      btn.textContent = dark ? '☀ 明亮' : '☾ 暗色';
+      btn.setAttribute('aria-label', dark ? '切換成明亮版' : '切換成暗色版');
+      btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+    }
+  }
+
+  function toggleTheme() {
+    var next = currentTheme() === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    applyTheme();
+  }
+
+  if (window.matchMedia) {
+    try {
+      matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+        if (!savedTheme()) applyTheme();
+      });
+    } catch (e) {}
+  }
+
+  // 找到上方的「設定」按鈕，在它前面放一個同樣樣式的切換按鈕。
+  function injectThemeButton() {
+    if (!isUnlocked() || !document.body || document.getElementById('lm-theme-btn')) return;
+    var target = null;
+    var list = document.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (el.closest('#lm-panel, #lm-seek, #lm-update')) continue;
+      var t = (el.textContent || '').replace(/\s+/g, '');
+      if (t.length <= 6 && (t.indexOf('設定') >= 0 || t.indexOf('收起') >= 0)) { target = el; break; }
+    }
+    if (!target) return; // 找不到就只放在 ♪ 面板裡
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'lm-theme-btn';
+    if (target.className && typeof target.className === 'string') b.className = target.className;
+    b.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleTheme();
+    });
+    target.parentNode.insertBefore(b, target);
+    applyTheme();
+  }
+
   // ---------------- 離線面板 ----------------
 
   function injectStyles() {
@@ -560,7 +655,11 @@
       '#lm-seek.lm-float{position:fixed;left:calc(52px + env(safe-area-inset-left));right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483644;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.92);color:#4a3b5c;box-shadow:0 4px 16px rgba(0,0,0,.18)}',
       '#lm-seek .lm-t{min-width:3.2em;text-align:center;opacity:.8}',
       '#lm-seek input{flex:1;min-width:0;height:28px;margin:0;accent-color:var(--lm-accent);touch-action:none}',
-      '#lm-seek input:disabled{opacity:.4}'
+      '#lm-seek input:disabled{opacity:.4}',
+      'html[data-lm-theme="dark"]{filter:invert(1) hue-rotate(180deg);background:#fff}',
+      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
+      'html[data-lm-theme="dark"] picture img{filter:none}',
+      '#lm-theme-btn{white-space:nowrap}'
     ].join('\n');
     document.head.appendChild(st);
   }
@@ -591,6 +690,7 @@
       '<p data-k="tip"></p>' +
       '<div class="lm-row">' +
       '<button type="button" data-a="all">下載全部音樂</button>' +
+      '<button type="button" class="lm-sub" data-a="theme">切換明亮 / 暗色</button>' +
       '<button type="button" class="lm-sub" data-a="clear">清除已存音樂</button>' +
       '<button type="button" class="lm-sub" data-a="close">關閉</button></div>';
     p.addEventListener('click', function (e) {
@@ -598,6 +698,7 @@
       if (a === 'close') p.remove();
       if (a === 'all') downloadAll();
       if (a === 'clear') clearAudio();
+      if (a === 'theme') toggleTheme();
     });
     document.body.appendChild(p);
     refreshPanel();
