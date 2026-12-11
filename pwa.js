@@ -7,6 +7,7 @@
  * - 鎖屏 / 通知列的播放控制（Media Session）
  * - 左下角的「離線」小按鈕：查看與下載全部音樂
  * - 接歌：指定的歌播完馬上接下一首（見 CHAINS）
+ * - 防誤觸返回：不小心滑到「返回」時先關掉打開的面板，否則提示「再滑一次離開」
  *
  * 不碰密碼門的邏輯，也不讀取或保存密碼。
  */
@@ -98,6 +99,7 @@
     if (!isUnlocked()) return;
     Array.prototype.forEach.call(document.querySelectorAll('audio, video'), hookMedia);
     injectOfflineButton();
+    installBackGuard();
     applyTheme();
     injectThemeButton();
     setTimeout(injectThemeButton, 1500);
@@ -460,6 +462,142 @@
         });
       }, btn ? 600 : 0);
     }, 0);
+  }
+
+  // ---------------- 防誤觸返回（Android 側滑返回、瀏覽器返回鍵） ----------------
+  // 在目前這頁上面多放一筆「保護用」的瀏覽紀錄。不小心返回時只會退回這筆：
+  // 有打開的面板就先關掉；沒有的話提示「再滑一次離開」，2 秒內再返回一次才真的離開。
+  // Chrome 會略過「沒有使用者操作就加上的紀錄」，所以保護紀錄是在使用者點畫面時才補上。
+
+  var guardArmed = false;
+  var exitTimer = 0;
+
+  function installBackGuard() {
+    if (window.__lmBackGuardDoc === document) return;
+    window.__lmBackGuardDoc = document;
+    // 重新整理後如果停在保護紀錄上，就不用再放一次。
+    guardArmed = !!(history.state && history.state.lmGuard);
+    ['pointerdown', 'touchstart', 'keydown'].forEach(function (t) {
+      document.addEventListener(t, armBackGuard, { capture: true, passive: true });
+    });
+    window.addEventListener('popstate', onBackGuardPop);
+    markHScroll();
+    setTimeout(markHScroll, 1500);
+    armBackGuard();
+  }
+
+  // 左右捲動的列（例如各幕的分頁列）滑到底時，不要把手勢傳給瀏覽器變成「上一頁」。
+  function markHScroll() {
+    if (!document.body) return;
+    var all = document.body.getElementsByTagName('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el.hasAttribute('data-lm-hscroll')) continue;
+      var ox = getComputedStyle(el).overflowX;
+      if (ox === 'auto' || ox === 'scroll') el.setAttribute('data-lm-hscroll', '');
+    }
+  }
+
+  function armBackGuard() {
+    if (guardArmed || !isUnlocked()) return;
+    try {
+      var st = history.state && typeof history.state === 'object' ? history.state : {};
+      var base = {};
+      for (var k in st) if (Object.prototype.hasOwnProperty.call(st, k)) base[k] = st[k];
+      base.lmBase = 1;
+      history.replaceState(base, '', location.href);
+      history.pushState({ lmGuard: 1 }, '', location.href);
+      guardArmed = true;
+    } catch (e) {}
+  }
+
+  function onBackGuardPop(e) {
+    var st = e.state;
+    if (!st || !st.lmBase) return; // 例如在各幕之間來回（#act…），照常處理
+    guardArmed = false;
+    if (closeTopOverlay()) {
+      armBackGuard();
+      return;
+    }
+    showBackToast('再滑一次離開');
+    clearTimeout(exitTimer);
+    // 2 秒沒有再返回，就把保護紀錄放回去（之後點一下畫面也會放回去）。
+    exitTimer = setTimeout(function () { if (!guardArmed) armBackGuard(); }, 2000);
+  }
+
+  function isShown(el) {
+    if (!el || el.hidden || !el.isConnected) return false;
+    var cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  var CLOSE_TEXT = /^(✕|✖|×|x|X|⨯|關閉|关闭|返回|收合|close|done|完成)$/i;
+
+  function findCloseButton(box) {
+    var btns = box.querySelectorAll('button, [role="button"], a, .close, [class*="close"]');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      var t = (b.textContent || '').replace(/\s+/g, '');
+      var label = (b.getAttribute('aria-label') || b.getAttribute('title') || '');
+      if (CLOSE_TEXT.test(t) || /關閉|关闭|close/i.test(label) || /(^|[\s_-])close([\s_-]|$)/i.test(b.className || '')) return b;
+    }
+    return null;
+  }
+
+  // 找畫面上最上層、打開著的彈出視窗或面板，關掉它。關掉了就回傳 true。
+  function closeTopOverlay() {
+    var mine = document.getElementById('lm-panel');
+    if (mine) { mine.remove(); return true; }
+    var player = findPlayerPanel();
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    var cands = [];
+    Array.prototype.forEach.call(document.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]'), function (el) {
+      if (isShown(el)) cands.push({ el: el, z: 1e9 });
+    });
+    var all = document.body ? document.body.getElementsByTagName('*') : [];
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el.id && el.id.indexOf('lm-') === 0) continue;
+      var cs = getComputedStyle(el);
+      if (cs.position !== 'fixed') continue;
+      if (player && (el === player || el.contains(player) || player.contains(el))) continue;
+      if (!isShown(el)) continue;
+      var r = el.getBoundingClientRect();
+      // 只看蓋住大半個畫面的（彈出視窗、側邊面板），不碰頂部列、播放面板這種長條。
+      if (r.width * r.height < vw * vh * 0.35 || r.height < vh * 0.4) continue;
+      cands.push({ el: el, z: parseInt(cs.zIndex, 10) || 0 });
+    }
+    cands.sort(function (a, b) { return b.z - a.z; });
+    for (var j = 0; j < cands.length; j++) {
+      var box = cands[j].el;
+      var btn = findCloseButton(box);
+      if (btn) { btn.click(); return true; }
+      if (box.tagName === 'DIALOG' && typeof box.close === 'function') { box.close(); return true; }
+      // 沒有關閉鈕：試試 Esc。
+      var ev = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+      box.dispatchEvent(new KeyboardEvent('keydown', ev));
+      document.dispatchEvent(new KeyboardEvent('keydown', ev));
+      if (!isShown(box)) return true;
+    }
+    return false;
+  }
+
+  function showBackToast(text) {
+    if (!document.body) return;
+    var t = document.getElementById('lm-toast');
+    if (!t) {
+      t = document.createElement('div');
+      t.id = 'lm-toast';
+      t.setAttribute('role', 'status');
+      document.body.appendChild(t);
+    }
+    t.textContent = text;
+    t.classList.add('lm-on');
+    clearTimeout(t.__h);
+    t.__h = setTimeout(function () { t.classList.remove('lm-on'); }, 2000);
   }
 
   // ---------------- 播放：背景播放、鎖屏控制 ----------------
@@ -1012,6 +1150,10 @@
     st.id = 'lm-pwa-style';
     st.textContent = [
       '#lm-update{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:2147483646;display:flex;gap:10px;align-items:center;padding:10px 12px 10px 16px;border-radius:12px;background:#2a231b;color:#f3ead9;border:1px solid #d7b07a;box-shadow:0 6px 24px rgba(0,0,0,.5);font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;white-space:nowrap}',
+      '#lm-toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translate(-50%,8px);z-index:2147483646;padding:9px 16px;border-radius:999px;background:rgba(30,24,18,.92);color:#f3ead9;font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap}',
+      '#lm-toast.lm-on{opacity:1;transform:translate(-50%,0)}',
+      'html,body{overscroll-behavior:none}',
+      '[data-lm-hscroll]{overscroll-behavior-x:contain}',
       '#lm-update button{border:0;border-radius:8px;padding:7px 12px;font:inherit;font-weight:650;background:#d7b07a;color:#1a140e}',
       '#lm-update button[data-a="later"]{background:transparent;color:#b8a789;padding:7px 6px}',
       '#lm-offline-btn{position:fixed;left:calc(10px + env(safe-area-inset-left));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483645;width:34px;height:34px;border-radius:50%;border:1px solid #3a3228;background:rgba(28,24,20,.85);color:#d7b07a;font:16px/1 system-ui,sans-serif;opacity:.6;padding:0}',
@@ -1033,7 +1175,7 @@
       '#lm-seek input{flex:1;min-width:0;height:28px;margin:0;accent-color:var(--lm-accent);touch-action:none}',
       '#lm-seek input:disabled{opacity:.4}',
       'html[data-lm-theme="dark"]{filter:invert(1) hue-rotate(180deg);background:#fff}',
-      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
+      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-toast,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
       'html[data-lm-theme="dark"] picture img{filter:none}',
       'html[data-lm-theme="dark"] [data-lm-bg]{transition:box-shadow .2s ease,transform .2s ease}',
       '#lm-theme-btn{white-space:nowrap}'
