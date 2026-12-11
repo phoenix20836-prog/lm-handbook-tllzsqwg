@@ -304,16 +304,36 @@
     el.addEventListener('pause', function () { if (el === current) setState('paused'); });
     el.addEventListener('ended', function () { if (el === current) setState('none'); });
     el.addEventListener('timeupdate', function () {
-      if (el !== current) return;
+      if (el !== current) {
+        // 音效播完後，進度條和鎖屏回到還在播的音樂。
+        if (el.paused || !isMusic(el) || (current && !current.paused && isMusic(current))) return;
+        current = el;
+        setMetadata(el, el.currentSrc || el.src);
+        setState('playing');
+      }
+      updateSeekBar();
       var now = Date.now();
       if (now - lastPos > 4000) { lastPos = now; updatePosition(el); }
     });
-    el.addEventListener('loadedmetadata', function () { if (el === current) updatePosition(el); });
+    el.addEventListener('loadedmetadata', function () { if (el === current) { updatePosition(el); updateSeekBar(); } });
+    el.addEventListener('durationchange', function () { if (el === current) updateSeekBar(); });
+    el.addEventListener('seeked', function () { if (el === current) updateSeekBar(); });
+    el.addEventListener('emptied', function () { if (el === current) updateSeekBar(); });
+  }
+
+  // 音樂（音樂/ 資料夾裡的，或長度超過 30 秒的）才接管進度條和鎖屏，短音效不搶。
+  function isMusic(el) {
+    var src = el.currentSrc || el.src || '';
+    var n = normalize(src);
+    if (n && n.indexOf(BASE + '%E9%9F%B3%E6%A8%82/') === 0) return true;
+    return isFinite(el.duration) && el.duration > 30;
   }
 
   function onPlay(el) {
     if (!(el instanceof HTMLMediaElement)) return;
+    if (current && current !== el && !current.paused && !isMusic(el)) return;
     current = el;
+    showSeekBar();
     var src = el.currentSrc || el.src;
     if (src && isAudioUrl(src)) {
       var n = normalize(src);
@@ -399,6 +419,120 @@
     } catch (e) {}
   }
 
+  // ---------------- 頁面裡的拖拉進度條 ----------------
+  // 手冊的播放器在加密內容裡，這裡從外面找到底部播放面板（有「淡出停止」「單曲循環」等按鈕的那塊），
+  // 在音量滑桿那一列上方插入進度條；找不到面板時改成畫面底部的一條浮動進度條。
+
+  var seekBar = null;
+  var seeking = false;
+
+  function fmt(t) {
+    if (!isFinite(t) || t < 0) return '--:--';
+    t = Math.floor(t);
+    var m = Math.floor(t / 60);
+    var sec = t % 60;
+    return m + ':' + (sec < 10 ? '0' : '') + sec;
+  }
+
+  function buildSeekBar() {
+    var bar = document.createElement('div');
+    bar.id = 'lm-seek';
+    bar.innerHTML = '<span class="lm-t" data-k="cur">0:00</span>' +
+      '<input type="range" min="0" max="1000" step="1" value="0" aria-label="播放進度">' +
+      '<span class="lm-t" data-k="dur">--:--</span>';
+    var input = bar.querySelector('input');
+    function preview() {
+      var d = current && current.duration;
+      if (isFinite(d)) bar.querySelector('[data-k="cur"]').textContent = fmt(input.value / 1000 * d);
+    }
+    function start() { seeking = true; }
+    function commit() {
+      var d = current && current.duration;
+      if (current && isFinite(d) && d > 0) {
+        var t = Math.min(d, Math.max(0, input.value / 1000 * d));
+        if (current.fastSeek && Math.abs(t - current.currentTime) > 5) current.fastSeek(t); else current.currentTime = t;
+      }
+      seeking = false;
+      updateSeekBar();
+    }
+    input.addEventListener('pointerdown', start);
+    input.addEventListener('touchstart', start, { passive: true });
+    input.addEventListener('input', function () { seeking = true; preview(); });
+    input.addEventListener('change', commit);
+    return bar;
+  }
+
+  function panelRange(root) {
+    var list = root.querySelectorAll('input[type="range"]');
+    for (var i = 0; i < list.length; i++) if (!list[i].closest('#lm-seek')) return list[i];
+    return null;
+  }
+
+  // 找到手冊底部的播放面板。
+  function findPlayerPanel() {
+    var keys = ['淡出停止', '單曲循環', '淡出接下一首', '停音效'];
+    var hit = null;
+    var cands = document.querySelectorAll('button, [role="button"], a, label, span, div');
+    for (var i = 0; i < cands.length && !hit; i++) {
+      var el = cands[i];
+      if (el.closest('#lm-panel, #lm-seek')) continue;
+      if (el.children.length > 3) continue;
+      var t = (el.textContent || '').trim();
+      for (var k = 0; k < keys.length; k++) if (t.indexOf(keys[k]) >= 0 && t.length < 20) { hit = el; break; }
+    }
+    if (!hit) return null;
+    var panel = null;
+    var withRange = null;
+    for (var a = hit.parentElement; a && a !== document.body; a = a.parentElement) {
+      if (!withRange && panelRange(a)) withRange = a;
+      var pos = getComputedStyle(a).position;
+      if (pos === 'fixed' || pos === 'sticky') { panel = a; break; }
+    }
+    return panel || withRange || hit.parentElement;
+  }
+
+  function placeSeekBar() {
+    if (!seekBar) seekBar = buildSeekBar();
+    var panel = findPlayerPanel();
+    if (panel) {
+      seekBar.className = 'lm-in-panel';
+      var range = panelRange(panel);
+      var row = range;
+      while (row && row.parentElement !== panel) row = row.parentElement;
+      if (seekBar.parentElement === panel && (!row || seekBar.nextSibling === row)) return;
+      if (row) panel.insertBefore(seekBar, row); else panel.appendChild(seekBar);
+      var accent = range ? getComputedStyle(range).accentColor : '';
+      if (accent && accent !== 'auto') seekBar.style.setProperty('--lm-accent', accent);
+    } else if (seekBar.parentElement !== document.body || seekBar.className !== 'lm-float') {
+      seekBar.className = 'lm-float';
+      document.body.appendChild(seekBar);
+    }
+  }
+
+  function showSeekBar() {
+    if (!isUnlocked() || !document.body) return;
+    // 播放面板通常在按下播放後才出現，等它畫好再放。
+    placeSeekBar();
+    setTimeout(function () { placeSeekBar(); updateSeekBar(); }, 300);
+    updateSeekBar();
+  }
+
+  function updateSeekBar() {
+    if (!seekBar) return;
+    var el = current;
+    var has = el && !el.ended && (el.currentSrc || el.src);
+    seekBar.hidden = !has;
+    if (!has || seeking) return;
+    if (!seekBar.isConnected) placeSeekBar();
+    var d = el.duration;
+    var input = seekBar.querySelector('input');
+    input.disabled = !isFinite(d) || d <= 0;
+    input.value = isFinite(d) && d > 0 ? Math.round(el.currentTime / d * 1000) : 0;
+    input.style.setProperty('--lm-p', (input.value / 10) + '%');
+    seekBar.querySelector('[data-k="cur"]').textContent = fmt(el.currentTime);
+    seekBar.querySelector('[data-k="dur"]').textContent = fmt(d);
+  }
+
   // ---------------- 離線面板 ----------------
 
   function injectStyles() {
@@ -419,7 +553,14 @@
       '#lm-panel .lm-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}',
       '#lm-panel button{flex:1 1 auto;border:0;border-radius:10px;padding:11px 12px;font:inherit;font-weight:650;background:#d7b07a;color:#1a140e}',
       '#lm-panel button.lm-sub{background:#2a231b;color:#f3ead9;border:1px solid #3a3228}',
-      '#lm-panel button:disabled{opacity:.5}'
+      '#lm-panel button:disabled{opacity:.5}',
+      '#lm-seek{display:flex;align-items:center;gap:10px;box-sizing:border-box;font:600 14px/1 "PingFang TC","Noto Sans TC",system-ui,sans-serif;font-variant-numeric:tabular-nums;color:inherit;--lm-accent:#7c4dbd}',
+      '#lm-seek[hidden]{display:none}',
+      '#lm-seek.lm-in-panel{width:100%;flex:1 0 100%;padding:8px 2px 4px}',
+      '#lm-seek.lm-float{position:fixed;left:calc(52px + env(safe-area-inset-left));right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483644;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.92);color:#4a3b5c;box-shadow:0 4px 16px rgba(0,0,0,.18)}',
+      '#lm-seek .lm-t{min-width:3.2em;text-align:center;opacity:.8}',
+      '#lm-seek input{flex:1;min-width:0;height:28px;margin:0;accent-color:var(--lm-accent);touch-action:none}',
+      '#lm-seek input:disabled{opacity:.4}'
     ].join('\n');
     document.head.appendChild(st);
   }
