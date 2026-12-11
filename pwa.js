@@ -6,6 +6,7 @@
  * - 音樂：播放時在背景整首存到裝置、預載目前這一幕和下一幕的音樂
  * - 鎖屏 / 通知列的播放控制（Media Session）
  * - 左下角的「離線」小按鈕：查看與下載全部音樂
+ * - 接歌：指定的歌播完馬上接下一首（見 CHAINS）
  *
  * 不碰密碼門的邏輯，也不讀取或保存密碼。
  */
@@ -26,6 +27,21 @@
   var hooked = new WeakSet();
   var current = null;
   var lastPos = 0;
+
+  // ---------------- 接歌設定（可自行增加） ----------------
+  // 某一首播完時，馬上接著播另一首：沒有空檔、不淡出。只對列在這裡的歌有效，不是全部自動連播。
+  // 開著「單曲循環」時照樣循環，不會接下一首。
+  //   from.file   ：播完那首的檔名（正規表示式，比對 音樂/ 裡的檔名）
+  //   from.title  ：或比對頁面上那首的曲名（播放按鈕或播放面板上的字）
+  //   to.button   ：要接的那首，在頁面上的播放按鈕曲名（優先按同一幕裡的那顆，面板標題會跟著更新）
+  //   to.file     ：按不到按鈕、或按了沒播出來時，直接播這個檔名的檔案
+  // 要加新的接歌，照格式多加一行即可。
+  var CHAINS = [
+    {
+      from: { file: /開場電台/, title: /電台音訊/ },
+      to: { button: /Me\s*And\s*The\s*Devil/i, file: /開場認罪/ }
+    }
+  ];
 
   // ---------------- 啟動 ----------------
 
@@ -73,6 +89,7 @@
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') checkForUpdate();
     });
+    document.addEventListener('click', rememberClick, true);
     document.addEventListener('play', function (e) {
       var t = e.target;
       if (t instanceof HTMLMediaElement && !hooked.has(t)) { hookMedia(t); onPlay(t); }
@@ -293,6 +310,158 @@
     }).then(refreshPanel);
   }
 
+  // ---------------- 接歌 ----------------
+
+  var lastClick = null;       // 最近一次按的播放按鈕 { el, text, t }
+  var trackInfo = new Map();  // 音樂網址 → { text, button }（從按鈕得知的曲名）
+  var chaining = false;
+
+  function textOf(el) {
+    return (el && el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function rememberClick(e) {
+    var b = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
+    if (!b || b.closest('#lm-panel, #lm-seek, #lm-update, #lm-theme-btn')) return;
+    var t = textOf(b);
+    if (t && t.length < 120) lastClick = { el: b, text: t, t: Date.now() };
+  }
+
+  function fileName(src) {
+    try { return decodeURIComponent(new URL(src, BASE).pathname.split('/').pop() || ''); } catch (e) { return ''; }
+  }
+
+  function noteTrackLabel(el, src) {
+    var n = src && normalize(src);
+    if (!n) return;
+    if (lastClick && Date.now() - lastClick.t < 2000) {
+      trackInfo.set(n, { text: lastClick.text, button: lastClick.el });
+      lastClick = null;
+    }
+    // 會被接歌的那首開始播時，先把要接的歌存好，播完才能無縫接上（離線也行）。
+    var rule = findChain(el, n);
+    if (rule) chainTargetUrl(rule).then(function (u) { if (u) cacheAudio(u).catch(function () {}); });
+  }
+
+  function playerTitleText() {
+    var panel = findPlayerPanel();
+    if (!panel) return '';
+    // 只取面板上不是按鈕的字（曲名），避免比對到「播放」「單曲循環」等按鈕。
+    var out = '';
+    var walk = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+    var node;
+    while ((node = walk.nextNode())) {
+      var p = node.parentElement;
+      if (p && p.closest('button, [role="button"], input, #lm-seek')) continue;
+      out += ' ' + node.nodeValue;
+    }
+    return out.replace(/\s+/g, ' ');
+  }
+
+  function findChain(el, n) {
+    var name = fileName(n);
+    var info = trackInfo.get(n);
+    var panelText = null;
+    for (var i = 0; i < CHAINS.length; i++) {
+      var f = CHAINS[i].from || {};
+      if (f.file && f.file.test(name)) return CHAINS[i];
+      if (f.title) {
+        if (info && f.title.test(info.text)) return CHAINS[i];
+        if (el === current) {
+          if (panelText === null) panelText = playerTitleText();
+          if (f.title.test(panelText)) return CHAINS[i];
+        }
+      }
+    }
+    return null;
+  }
+
+  function loopIsOn(el) {
+    if (el.loop) return true;
+    var panel = findPlayerPanel();
+    if (!panel) return false;
+    var btns = panel.querySelectorAll('button, [role="button"]');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (textOf(b).indexOf('單曲循環') < 0) continue;
+      if (b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true') return true;
+      if (/(^|[\s_-])(on|active|is-active|selected|checked|enabled|looping)($|[\s_-])/i.test(b.className || '')) return true;
+    }
+    return false;
+  }
+
+  function sectionOf(el) {
+    return el && el.closest ? el.closest('section[id], article[id], [id^="act"]') : null;
+  }
+
+  function findTargetButton(rule, fromInfo) {
+    var re = rule.to && rule.to.button;
+    if (!re) return null;
+    var list = [];
+    var p = findPlayerPanel();
+    var cands = document.querySelectorAll('button, [role="button"], a');
+    for (var i = 0; i < cands.length; i++) {
+      var b = cands[i];
+      if (b.closest('#lm-panel, #lm-seek, #lm-update')) continue;
+      if (p && p.contains(b)) continue;
+      var t = textOf(b);
+      if (t.length < 120 && re.test(t)) list.push(b);
+    }
+    if (!list.length) return null;
+    var want = sectionOf(fromInfo && fromInfo.button);
+    if (!want) {
+      var id = decodeURIComponent((location.hash || '').slice(1));
+      want = id ? document.getElementById(id) : null;
+    }
+    if (want) for (var j = 0; j < list.length; j++) if (want.contains(list[j])) return list[j];
+    return list[0];
+  }
+
+  function chainTargetUrl(rule) {
+    var re = rule.to && rule.to.file;
+    if (!re) return Promise.resolve(null);
+    var label = rule.to.button;
+    function pick(urls) {
+      var hits = urls.filter(function (u) { return re.test(fileName(u)); });
+      if (label) {
+        var better = hits.filter(function (u) { return label.test(fileName(u)); });
+        if (better.length) return better[0];
+      }
+      return hits[0] || null;
+    }
+    // 先找頁面裡實際用到的檔案，再找 audio-manifest 的清單。
+    var inPage = pick(Array.from(collectAudio(document, true)));
+    if (inPage) return Promise.resolve(inPage);
+    return loadManifest().then(function (map) { return pick(Array.from(map.keys())); });
+  }
+
+  function onEndedChain(el) {
+    var n = normalize(el.currentSrc || el.src);
+    if (!n || chaining) return;
+    var rule = findChain(el, n);
+    if (!rule || loopIsOn(el)) return;
+    var fromInfo = trackInfo.get(n);
+    // 等頁面自己的「播完」處理先跑完；如果頁面自己又從頭播（循環），就不接。
+    setTimeout(function () {
+      if (!el.paused || loopIsOn(el)) return;
+      chaining = true;
+      var btn = findTargetButton(rule, fromInfo);
+      if (btn) btn.click();
+      setTimeout(function () {
+        chaining = false;
+        var playing = current && !current.paused && normalize(current.currentSrc || current.src) !== n;
+        if (playing) return;
+        // 按鈕沒播出來（找不到按鈕，或手機在背景擋下新的播放器）：用同一個播放器直接播。
+        chainTargetUrl(rule).then(function (u) {
+          if (!u || (current && !current.paused && normalize(current.currentSrc || current.src) !== n)) return;
+          el.src = u;
+          el.currentTime = 0;
+          el.play().catch(function () {});
+        });
+      }, btn ? 600 : 0);
+    }, 0);
+  }
+
   // ---------------- 播放：背景播放、鎖屏控制 ----------------
 
   function patchMediaPlay() {
@@ -309,7 +478,10 @@
     hooked.add(el);
     el.addEventListener('play', function () { onPlay(el); });
     el.addEventListener('pause', function () { if (el === current) setState('paused'); });
-    el.addEventListener('ended', function () { if (el === current) setState('none'); });
+    el.addEventListener('ended', function () {
+      if (el === current) setState('none');
+      onEndedChain(el);
+    });
     el.addEventListener('timeupdate', function () {
       if (el !== current) {
         // 音效播完後，進度條和鎖屏回到還在播的音樂。
@@ -342,6 +514,7 @@
     current = el;
     showSeekBar();
     var src = el.currentSrc || el.src;
+    noteTrackLabel(el, src);
     if (src && isAudioUrl(src)) {
       var n = normalize(src);
       isCached(n).then(function (hit) { if (!hit && navigator.onLine) cacheAudio(n).then(refreshPanel, function () {}); });
