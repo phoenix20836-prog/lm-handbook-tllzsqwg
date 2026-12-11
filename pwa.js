@@ -567,6 +567,7 @@
     var root = document.documentElement;
     var dark = currentTheme() === 'dark';
     if (dark) root.setAttribute('data-lm-theme', 'dark'); else root.removeAttribute('data-lm-theme');
+    if (dark) startDarkTuning(); else stopDarkTuning();
     var meta = document.querySelector('meta[name="theme-color"]');
     if (!meta && dark && document.head) {
       meta = document.createElement('meta');
@@ -587,6 +588,161 @@
       btn.setAttribute('aria-label', dark ? '切換成明亮版' : '切換成暗色版');
       btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
     }
+  }
+
+  // ---------------- 暗色版：讓各角色的底色看得出來 ----------------
+  // 濾鏡會把很淡的底色（淡綠、淡橘、淡藍、淡黃）反轉成幾乎全黑。暗色版時，
+  // 把這些淡底色在「反轉前」調深、調飽和一點，反轉後就是看得出顏色的深色底；
+  // 灰色小字也調深一點，反轉後變亮。頁面本身的底色和明亮版都不變。
+
+  var tuneObserver = null;
+  var tuneTimer = null;
+  var tuning = false;
+
+  function parseColor(str) {
+    var hx = /^\s*#([0-9a-f]{3,8})\s*$/i.exec(str || '');
+    if (hx) {
+      var h = hx[1];
+      if (h.length <= 4) h = h.split('').map(function (ch) { return ch + ch; }).join('');
+      return { r: parseInt(h.slice(0, 2), 16) / 255, g: parseInt(h.slice(2, 4), 16) / 255, b: parseInt(h.slice(4, 6), 16) / 255, a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1 };
+    }
+    var m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/.exec(str || '');
+    if (!m) return null;
+    var a = m[4] === undefined ? 1 : (m[4].slice(-1) === '%' ? parseFloat(m[4]) / 100 : parseFloat(m[4]));
+    return { r: +m[1] / 255, g: +m[2] / 255, b: +m[3] / 255, a: a };
+  }
+
+  function toHsl(c) {
+    var max = Math.max(c.r, c.g, c.b);
+    var min = Math.min(c.r, c.g, c.b);
+    var l = (max + min) / 2;
+    var h = 0;
+    var s = 0;
+    if (max !== min) {
+      var d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === c.r) h = (c.g - c.b) / d + (c.g < c.b ? 6 : 0);
+      else if (max === c.g) h = (c.b - c.r) / d + 2;
+      else h = (c.r - c.g) / d + 4;
+      h *= 60;
+    }
+    return { h: h, s: s, l: l, a: c.a };
+  }
+
+  function hsl(h, s, l, a) {
+    return 'hsla(' + Math.round(h) + ', ' + Math.round(s * 100) + '%, ' + Math.round(l * 100) + '%, ' + (a == null ? 1 : a) + ')';
+  }
+
+  // 淡底色（有色相、很亮）→ 反轉前調成較深、較飽和的同色系。
+  var pageBg = null;
+
+  function sameColor(a, b) {
+    return a && b && Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b) < 0.03;
+  }
+
+  function tunedBackground(c) {
+    var x = toHsl(c);
+    var chroma = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+    if (x.a < 0.08 || x.l < 0.86 || chroma < 0.03 || sameColor(c, pageBg)) return null;
+    return hsl(x.h, Math.max(x.s, 0.55), 0.74, Math.max(x.a, 0.9));
+  }
+
+  function untuneElement(el) {
+    if (el.hasAttribute('data-lm-bg')) {
+      el.style.removeProperty('background-color');
+      if (el.getAttribute('data-lm-bg') === 'img') el.style.removeProperty('background-image');
+      el.removeAttribute('data-lm-bg');
+    }
+    if (el.hasAttribute('data-lm-fg')) {
+      el.style.removeProperty('color');
+      el.removeAttribute('data-lm-fg');
+    }
+  }
+
+  function tuneElement(el) {
+    if (el.closest('#lm-panel, #lm-update, #lm-offline-btn, #lm-seek')) return;
+    var tag = el.tagName;
+    if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'SVG' || tag === 'svg' || tag === 'SCRIPT' || tag === 'STYLE') return;
+    var cs = getComputedStyle(el);
+    // 佔滿整個畫面的外框視為頁面底色，不動。
+    var fullPage = el.offsetWidth >= window.innerWidth * 0.98 && el.offsetHeight >= window.innerHeight * 0.9;
+    var bg = fullPage ? null : parseColor(cs.backgroundColor);
+    var tuned = bg && tunedBackground(bg);
+    if (!tuned && !fullPage && (!bg || bg.a < 0.08) && /gradient/.test(cs.backgroundImage || '')) {
+      // 淡色漸層：每個色點都是淡底色時，換成一個調過的單色。
+      var stops = (cs.backgroundImage.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).map(parseColor).filter(Boolean);
+      if (stops.length && stops.every(function (c) { return tunedBackground(c); })) {
+        el.style.setProperty('background-image', 'none', 'important');
+        el.style.setProperty('background-color', tunedBackground(stops[0]), 'important');
+        el.setAttribute('data-lm-bg', 'img');
+      }
+    } else if (tuned && !el.style.getPropertyValue('background-color')) {
+      el.style.setProperty('background-color', tuned, 'important');
+      el.setAttribute('data-lm-bg', '1');
+    }
+    // 灰色字（反轉後太暗）：調深一點，反轉後就變亮。
+    var fg = parseColor(cs.color);
+    if (fg && !el.style.getPropertyValue('color')) {
+      var f = toHsl(fg);
+      var parent = el.parentElement ? getComputedStyle(el.parentElement).color : '';
+      if (f.s < 0.18 && f.l > 0.42 && f.l < 0.75 && parent !== cs.color) {
+        el.style.setProperty('color', hsl(f.h, f.s, 0.3, f.a), 'important');
+        el.setAttribute('data-lm-fg', '1');
+      }
+    }
+  }
+
+  function readPageBg() {
+    var b = parseColor(getComputedStyle(document.body).backgroundColor);
+    if (!b || b.a < 0.08) b = parseColor(getComputedStyle(document.documentElement).backgroundColor);
+    pageBg = b && b.a >= 0.08 ? b : null;
+  }
+
+  function tuneTree(root) {
+    if (!root || root.nodeType !== 1) return;
+    tuning = true;
+    if (root === document.body || !pageBg) readPageBg();
+    try {
+      var all = [root].concat(Array.prototype.slice.call(root.getElementsByTagName('*')));
+      all.forEach(untuneElement);
+      all.forEach(tuneElement);
+    } finally {
+      tuning = false;
+    }
+  }
+
+  function startDarkTuning() {
+    if (!document.body) return;
+    tuneTree(document.body);
+    if (tuneObserver || !window.MutationObserver) return;
+    var pending = new Set();
+    tuneObserver = new MutationObserver(function (records) {
+      if (tuning) return;
+      records.forEach(function (r) {
+        if (r.type === 'attributes') {
+          if (r.attributeName === 'class') pending.add(r.target);
+        } else {
+          r.addedNodes.forEach(function (n) { if (n.nodeType === 1) pending.add(n); });
+        }
+      });
+      if (!pending.size) return;
+      clearTimeout(tuneTimer);
+      tuneTimer = setTimeout(function () {
+        var list = Array.from(pending);
+        pending.clear();
+        if (document.documentElement.getAttribute('data-lm-theme') !== 'dark') return;
+        list.forEach(function (n) { if (n.isConnected) tuneTree(n); });
+        tuneObserver.takeRecords();
+      }, 30);
+    });
+    tuneObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+  }
+
+  function stopDarkTuning() {
+    if (tuneObserver) { tuneObserver.disconnect(); tuneObserver = null; }
+    clearTimeout(tuneTimer);
+    if (!document.body) return;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lm-bg], [data-lm-fg]'), untuneElement);
   }
 
   function toggleTheme() {
