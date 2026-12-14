@@ -1335,6 +1335,7 @@
 
   function initTopBarSync() {
     lastTopBarH = -1;
+    document.documentElement.setAttribute('data-lm-app', '1');
     window.addEventListener('resize', syncTopBarHeight);
     window.addEventListener('orientationchange', function () { setTimeout(syncTopBarHeight, 300); });
     syncTopBarHeight();
@@ -1555,6 +1556,24 @@
       '#lm-top-btn{position:fixed;right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));bottom:calc(max(var(--lm-pbar-h,0px),env(safe-area-inset-bottom,0px)) + 10px);z-index:2147483645;width:38px;height:38px;border-radius:50%;border:1px solid #d7b07a;background:rgba(28,24,20,.9);color:#e8c45e;font:700 19px/1 system-ui,sans-serif;padding:0;opacity:.85;box-shadow:0 3px 10px rgba(0,0,0,.45);transition:opacity .15s,background .15s,color .15s;-webkit-tap-highlight-color:transparent;touch-action:manipulation}',
       '#lm-top-btn[data-state="idle"]{opacity:.35}',
       '#lm-top-btn[data-state="back"]{background:#d7b07a;color:#1a140e;border-color:#f0d58a;opacity:1}',
+      // 頁面底部留白跟著播放列的高度走：播放列多高，最下面就多留多少，再加上兩顆小圓鈕的位置。
+      'html[data-lm-app] body{padding-bottom:222px;padding-bottom:calc(var(--lm-pbar-h,0px) + 72px + env(safe-area-inset-bottom,0px))}',
+      'html #toast{bottom:calc(var(--lm-pbar-h,0px) + 64px)}',
+      // 播放列精簡版面：歌名＋隱藏／關閉、進度條、五顆控制鈕排一列、狀態＋音量。
+      'html #pbar.show{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px 8px;padding-top:8px;padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))}',
+      'html #pbar .pr{display:contents}',
+      'html #pbar .pl{grid-column:1;grid-row:1;min-width:0;text-align:left;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal;word-break:break-word;line-height:1.3;font-weight:600}',
+      'html #pbar #bHide{grid-column:2;grid-row:1}',
+      'html #pbar #bClose{grid-column:3;grid-row:1}',
+      'html #pbar #lm-seek.lm-in-panel{grid-column:1/-1;grid-row:2;width:auto;padding:0 2px}',
+      'html #pbar .pc{grid-column:1/-1;grid-row:3;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) minmax(0,1.15fr) minmax(0,1.6fr) minmax(0,1fr);gap:6px}',
+      'html #pbar .pc button{width:100%;min-width:0;box-sizing:border-box;min-height:38px;padding:3px 2px;gap:2px;font-size:12px;font-size:clamp(11px,3.2vw,13px);line-height:1.25;white-space:normal;word-break:keep-all;text-align:center}',
+      'html #pbar #pst{grid-column:1;grid-row:4;min-width:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.85}',
+      'html #pbar #vol{grid-column:2/-1;grid-row:4;width:128px;max-width:40vw;justify-self:end;margin:0}',
+      // 按「▼ 隱藏」之後只剩一列：歌名、狀態、展開。
+      'html #pbar.mini #lm-seek,html #pbar.mini .pc,html #pbar.mini #vol,html #pbar.mini #bClose{display:none}',
+      'html #pbar.mini #pst{grid-column:2;grid-row:1;max-width:9em}',
+      'html #pbar.mini #bHide{grid-column:3;grid-row:1}',
       '.act-sum{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start;margin:8px 0 14px}',
       '.act-sum .sum-props h3,.act-sum .sum-droom h3{margin:0 0 8px}',
       '.act-sum .sum-props .items{margin-top:0}',
