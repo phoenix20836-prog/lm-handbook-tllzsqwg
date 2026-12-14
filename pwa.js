@@ -111,6 +111,8 @@
     applyTheme();
     injectThemeButton();
     setTimeout(injectThemeButton, 1500);
+    initTopBarSync();
+    injectTopButton();
     preloadAround();
     // 有些內容是腳本稍後才產生，晚一點再預載一次。
     setTimeout(preloadAround, 1500);
@@ -332,7 +334,7 @@
 
   function rememberClick(e) {
     var b = e.target && e.target.closest ? e.target.closest('button, [role="button"], a') : null;
-    if (!b || b.closest('#lm-panel, #lm-seek, #lm-update, #lm-theme-btn')) return;
+    if (!b || b.closest('#lm-panel, #lm-seek, #lm-update, #lm-theme-btn, #lm-top-btn')) return;
     var t = textOf(b);
     if (t && t.length < 120) lastClick = { el: b, text: t, t: Date.now() };
   }
@@ -839,7 +841,8 @@
     if (!isUnlocked() || !document.body) return;
     // 播放面板通常在按下播放後才出現，等它畫好再放。
     placeSeekBar();
-    setTimeout(function () { placeSeekBar(); updateSeekBar(); }, 300);
+    syncTopBarHeight();
+    setTimeout(function () { placeSeekBar(); updateSeekBar(); syncTopBarHeight(); }, 300);
     updateSeekBar();
   }
 
@@ -1020,7 +1023,7 @@
   }
 
   function tuneElement(el) {
-    if (el.closest('#lm-panel, #lm-update, #lm-offline-btn, #lm-seek')) return;
+    if (el.closest('#lm-panel, #lm-update, #lm-offline-btn, #lm-top-btn, #lm-seek')) return;
     var tag = el.tagName;
     if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'SVG' || tag === 'svg' || tag === 'SCRIPT' || tag === 'STYLE') return;
     var cs = getComputedStyle(el);
@@ -1317,6 +1320,200 @@
     });
   }
 
+  // ---------------- 播放列高度同步 + 回最上面／回到剛剛的段落 ----------------
+  // 右下角的小圓鈕。第一下：記住現在看到的段落，捲到最上面（箭頭變成 ↓）。
+  // 第二下：回到剛剛那個段落。記的是「段落本身」而不是捲動距離，所以中間展開、收合或改字體大小也回得去。
+  // 自己捲回原來的位置、或切到別的幕，記憶就清掉，按鈕變回 ↑。
+  var lastTopBarH = -1;
+
+  function observeTopBar(bar) {
+    if (!bar || bar.__lmTopBarObs) return;
+    bar.__lmTopBarObs = true;
+    try { if (window.ResizeObserver) new ResizeObserver(syncTopBarHeight).observe(bar); } catch (e) {}
+    try { if (window.MutationObserver) new MutationObserver(syncTopBarHeight).observe(bar, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] }); } catch (e) {}
+  }
+
+  function initTopBarSync() {
+    lastTopBarH = -1;
+    window.addEventListener('resize', syncTopBarHeight);
+    window.addEventListener('orientationchange', function () { setTimeout(syncTopBarHeight, 300); });
+    syncTopBarHeight();
+    setTimeout(syncTopBarHeight, 600);
+  }
+
+  function syncTopBarHeight() {
+    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    var h = 0;
+    var bar = document.getElementById('pbar') || findPlayerPanel();
+    if (bar) {
+      observeTopBar(bar);
+      if (isShown(bar)) {
+        var r = bar.getBoundingClientRect();
+        if (r.height > 0 && r.bottom >= vh - 24) h = Math.max(h, Math.ceil(vh - r.top));
+      }
+    }
+    if (seekBar && seekBar.classList.contains('lm-float') && !seekBar.hidden && isShown(seekBar)) {
+      var sr = seekBar.getBoundingClientRect();
+      if (sr.height > 0 && sr.bottom >= vh - 24) h = Math.max(h, Math.ceil(vh - sr.top));
+    }
+    if (h === lastTopBarH) return;
+    lastTopBarH = h;
+    document.documentElement.style.setProperty('--lm-pbar-h', h + 'px');
+  }
+
+  function currentPane() {
+    var on = document.querySelector('section.pane.on, section.pane.active, .pane.on, .pane.active');
+    if (on && isShown(on)) return on;
+    var id = decodeURIComponent((location.hash || '').slice(1));
+    var byId = id ? (document.getElementById(id) || document.getElementById('p_' + id)) : null;
+    if (byId && isShown(byId)) return byId;
+    var panes = document.querySelectorAll('section.pane');
+    for (var i = 0; i < panes.length; i++) if (isShown(panes[i])) return panes[i];
+    return document.querySelector('main') || document.body;
+  }
+
+  var topMemo = null;
+
+  function injectTopButton() {
+    if (!isUnlocked() || !document.body || document.getElementById('lm-top-btn')) return;
+    stopScrollAnim();
+    scrollCancelBound = false;
+    topMemo = null;
+    var b = document.createElement('button');
+    b.id = 'lm-top-btn';
+    b.type = 'button';
+    b.addEventListener('click', onTopButton);
+    document.body.appendChild(b);
+    window.addEventListener('scroll', onTopScroll, { passive: true });
+    window.addEventListener('hashchange', function () { topMemo = null; setTimeout(refreshTopButton, 80); });
+    document.addEventListener('click', function (e) {
+      var t = e.target && e.target.closest ? e.target.closest('.tabs button') : null;
+      if (t) { topMemo = null; setTimeout(refreshTopButton, 80); }
+    }, true);
+    refreshTopButton();
+  }
+
+  function pageY() {
+    return window.pageYOffset || document.documentElement.scrollTop || (document.body && document.body.scrollTop) || 0;
+  }
+
+  var scrollAnimId = 0;
+  var scrollCancelBound = false;
+
+  function stopScrollAnim() {
+    if (scrollAnimId) {
+      cancelAnimationFrame(scrollAnimId);
+      scrollAnimId = 0;
+    }
+  }
+
+  function jumpY(y) {
+    try { window.scrollTo({ top: y, behavior: 'instant' }); } catch (e) { window.scrollTo(0, y); }
+  }
+
+  function scrollToY(y) {
+    stopScrollAnim();
+    var start = pageY();
+    var dist = y - start;
+    var calm = false;
+    try { calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+    if (calm || Math.abs(dist) < 4 || typeof requestAnimationFrame !== 'function') {
+      jumpY(y);
+      return;
+    }
+    if (!scrollCancelBound) {
+      scrollCancelBound = true;
+      window.addEventListener('touchstart', stopScrollAnim, { passive: true });
+      window.addEventListener('wheel', stopScrollAnim, { passive: true });
+      window.addEventListener('keydown', stopScrollAnim, { passive: true });
+    }
+    // 固定在 80–160ms 內完成，即使長段落也能瞬間滾到位，同時保留方向感。
+    var dur = Math.min(160, Math.max(80, Math.round(Math.abs(dist) / 50)));
+    var getNow = (typeof performance !== 'undefined' && performance.now) ? function () { return performance.now(); } : Date.now;
+    var t0 = getNow();
+    function step() {
+      var p = Math.min(1, Math.max(0, (getNow() - t0) / dur));
+      var eased = 1 - Math.pow(1 - p, 3);
+      jumpY(Math.round(start + dist * eased));
+      if (p < 1) {
+        scrollAnimId = requestAnimationFrame(step);
+      } else {
+        scrollAnimId = 0;
+      }
+    }
+    scrollAnimId = requestAnimationFrame(step);
+  }
+
+  // 找出現在畫面最上面（頂部列下面）的那個段落。
+  function findAnchor() {
+    var pane = currentPane();
+    if (!pane || !document.elementFromPoint) return null;
+    var head = document.querySelector('header');
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var y0 = 0;
+    if (head) { var hr = head.getBoundingClientRect(); if (hr.bottom > 0 && hr.bottom < vh * 0.7) y0 = hr.bottom; }
+    var bar = document.getElementById('pbar') || findPlayerPanel();
+    var xs = [0.5, 0.3, 0.7, 0.15, 0.85];
+    for (var dy = 10; dy <= 170; dy += 20) {
+      for (var i = 0; i < xs.length; i++) {
+        var el = document.elementFromPoint(vw * xs[i], y0 + dy);
+        if (!el || el === pane || !pane.contains(el)) continue;
+        if (el.closest('#pbar, [id^="lm-"]') || (bar && bar.contains(el))) continue;
+        var block = el.closest('p, li, summary, h2, h3, h4, tr, .stage, .bkt-h, .mg, .readcue, .card, .room, .chips, div, details') || el;
+        if (block === pane || !pane.contains(block)) block = el;
+        var r = block.getBoundingClientRect();
+        if (r.height > vh * 1.5) continue;
+        return { el: block, offset: r.top };
+      }
+    }
+    return null;
+  }
+
+  function onTopButton(e) {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    var y = pageY();
+    var pane = currentPane();
+    if (topMemo && topMemo.pane !== pane) topMemo = null;
+    if (topMemo) {
+      var m = topMemo;
+      topMemo = null;
+      var target = m.y;
+      if (m.el && m.el.isConnected && isShown(m.el)) target = y + m.el.getBoundingClientRect().top - m.offset;
+      scrollToY(Math.max(0, Math.round(target)));
+    } else if (y > 40) {
+      var a = findAnchor();
+      topMemo = { y: y, el: a ? a.el : null, offset: a ? a.offset : 0, pane: pane, armed: false };
+      scrollToY(0);
+    } else {
+      showBackToast('已經在最上面了');
+    }
+    refreshTopButton();
+  }
+
+  function onTopScroll() {
+    var m = topMemo;
+    if (m) {
+      var y = pageY();
+      // 先等捲動離開原來的位置（armed），之後如果自己又捲回原處，就不用再記了。
+      if (!m.armed) { if (y < m.y - Math.min(200, m.y / 2)) m.armed = true; }
+      else if (y >= m.y - 30) topMemo = null;
+    }
+    refreshTopButton();
+  }
+
+  function refreshTopButton() {
+    var b = document.getElementById('lm-top-btn');
+    if (!b) return;
+    var state = topMemo ? 'back' : (pageY() > 40 ? 'top' : 'idle');
+    if (b.getAttribute('data-state') === state) return;
+    b.setAttribute('data-state', state);
+    b.textContent = state === 'back' ? '↓' : '↑';
+    var label = state === 'back' ? '回到剛剛看到的段落' : '回到最上面';
+    b.title = label;
+    b.setAttribute('aria-label', label);
+  }
+
   // ---------------- 離線面板 ----------------
 
   function injectStyles() {
@@ -1325,13 +1522,13 @@
     st.id = 'lm-pwa-style';
     st.textContent = [
       '#lm-update{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:2147483646;display:flex;gap:10px;align-items:center;padding:10px 12px 10px 16px;border-radius:12px;background:#2a231b;color:#f3ead9;border:1px solid #d7b07a;box-shadow:0 6px 24px rgba(0,0,0,.5);font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;white-space:nowrap}',
-      '#lm-toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translate(-50%,8px);z-index:2147483646;padding:9px 16px;border-radius:999px;background:rgba(30,24,18,.92);color:#f3ead9;font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap}',
+      '#lm-toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));bottom:calc(max(var(--lm-pbar-h,0px),env(safe-area-inset-bottom,0px)) + 64px);transform:translate(-50%,8px);z-index:2147483646;padding:9px 16px;border-radius:999px;background:rgba(30,24,18,.92);color:#f3ead9;font:15px/1.3 "PingFang TC","Noto Sans TC",system-ui,sans-serif;pointer-events:none;opacity:0;transition:opacity .18s,transform .18s;white-space:nowrap}',
       '#lm-toast.lm-on{opacity:1;transform:translate(-50%,0)}',
       'html,body{overscroll-behavior:none}',
       '[data-lm-hscroll]{overscroll-behavior-x:contain}',
       '#lm-update button{border:0;border-radius:8px;padding:7px 12px;font:inherit;font-weight:650;background:#d7b07a;color:#1a140e}',
       '#lm-update button[data-a="later"]{background:transparent;color:#b8a789;padding:7px 6px}',
-      '#lm-offline-btn{position:fixed;left:calc(10px + env(safe-area-inset-left));bottom:calc(10px + env(safe-area-inset-bottom));z-index:2147483645;width:34px;height:34px;border-radius:50%;border:1px solid #3a3228;background:rgba(28,24,20,.85);color:#d7b07a;font:16px/1 system-ui,sans-serif;opacity:.6;padding:0}',
+      '#lm-offline-btn{position:fixed;left:calc(10px + env(safe-area-inset-left));bottom:calc(10px + env(safe-area-inset-bottom));bottom:calc(max(var(--lm-pbar-h,0px),env(safe-area-inset-bottom,0px)) + 10px);z-index:2147483645;width:34px;height:34px;border-radius:50%;border:1px solid #3a3228;background:rgba(28,24,20,.85);color:#d7b07a;font:16px/1 system-ui,sans-serif;opacity:.6;padding:0}',
       '#lm-offline-btn[data-off="1"]{color:#e3a39a;opacity:.9}',
       '#lm-panel{position:fixed;inset:auto 0 0 0;z-index:2147483647;max-width:440px;margin:0 auto;padding:18px 18px calc(18px + env(safe-area-inset-bottom));background:#1c1814;color:#f3ead9;border:1px solid #3a3228;border-radius:16px 16px 0 0;box-shadow:0 -8px 30px rgba(0,0,0,.6);font:15px/1.5 "PingFang TC","Noto Sans TC",system-ui,sans-serif}',
       '#lm-panel h2{margin:0 0 8px;font-size:17px;font-weight:650;letter-spacing:.06em}',
@@ -1350,10 +1547,14 @@
       '#lm-seek input{flex:1;min-width:0;height:28px;margin:0;accent-color:var(--lm-accent);touch-action:none}',
       '#lm-seek input:disabled{opacity:.4}',
       'html[data-lm-theme="dark"]{filter:invert(1) hue-rotate(180deg);background:#fff}',
-      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-toast,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn{filter:invert(1) hue-rotate(180deg)}',
+      'html[data-lm-theme="dark"] img,html[data-lm-theme="dark"] video,html[data-lm-theme="dark"] picture,html[data-lm-theme="dark"] canvas,html[data-lm-theme="dark"] iframe,html[data-lm-theme="dark"] #lm-update,html[data-lm-theme="dark"] #lm-toast,html[data-lm-theme="dark"] #lm-panel,html[data-lm-theme="dark"] #lm-offline-btn,html[data-lm-theme="dark"] #lm-top-btn{filter:invert(1) hue-rotate(180deg)}',
       'html[data-lm-theme="dark"] picture img{filter:none}',
       'html[data-lm-theme="dark"] [data-lm-bg]{transition:box-shadow .2s ease,transform .2s ease}',
       '#lm-theme-btn{white-space:nowrap}',
+      // 右下角：回最上面／回到剛剛的段落
+      '#lm-top-btn{position:fixed;right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));bottom:calc(max(var(--lm-pbar-h,0px),env(safe-area-inset-bottom,0px)) + 10px);z-index:2147483645;width:38px;height:38px;border-radius:50%;border:1px solid #d7b07a;background:rgba(28,24,20,.9);color:#e8c45e;font:700 19px/1 system-ui,sans-serif;padding:0;opacity:.85;box-shadow:0 3px 10px rgba(0,0,0,.45);transition:opacity .15s,background .15s,color .15s;-webkit-tap-highlight-color:transparent;touch-action:manipulation}',
+      '#lm-top-btn[data-state="idle"]{opacity:.35}',
+      '#lm-top-btn[data-state="back"]{background:#d7b07a;color:#1a140e;border-color:#f0d58a;opacity:1}',
       '.act-sum{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start;margin:8px 0 14px}',
       '.act-sum .sum-props h3,.act-sum .sum-droom h3{margin:0 0 8px}',
       '.act-sum .sum-props .items{margin-top:0}',
